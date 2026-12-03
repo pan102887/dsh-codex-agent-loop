@@ -8,6 +8,11 @@
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 
+export { CodexAgent, CodexFactory, CodexInbox, CodexModel } from './agent.ts'
+export type { CodexFactoryConfig, CodexResumeAgentOptions } from './agent.ts'
+export { CodexHarnessClosedError, CodexHarnessRuntime, CodexHarnessStartError } from './harness.ts'
+export type { CodexHarnessRuntimeConfig, StartThreadOptions } from './harness.ts'
+
 export const name = 'codex-harness'
 export const inject = ['agents'] as const
 

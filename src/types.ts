@@ -197,3 +197,16 @@ export interface TurnInterruptParams {
 
 /** Lifecycle status values the server reports for a turn. */
 export type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress'
+
+/** Folded state of the codex thread projection: the durable thread id, if one was logged. */
+export interface CodexThreadProjectionState {
+  /** Id of the codex thread backing this session, or null before the first thread starts. */
+  threadId: string | null
+}
+
+/** Session log event appended after a codex thread becomes active. */
+declare module '@deepseek-ai/dsh-session' {
+  interface SessionEventMap {
+    'codex-harness/thread/started': { threadId: string; thread: ThreadInfo }
+  }
+}

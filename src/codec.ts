@@ -19,6 +19,7 @@
 
 import { EventEmitter } from 'node:events'
 import { StringDecoder } from 'node:string_decoder'
+import type { Readable, Writable } from 'node:stream'
 import type { CodexRpcError, CodexRpcNotification, CodexRpcRequest, CodexRpcResponse } from './types.ts'
 
 /** Per-request rejection deadline when the constructor sets none. */
@@ -49,12 +50,12 @@ export class CodexRpcClient extends EventEmitter {
   private buffer = ''
   private writeQueue: Promise<void> = Promise.resolve()
   private readonly decoder = new StringDecoder('utf8')
-  private readonly stdin: NodeJS.WritableStream
-  private readonly stdout: NodeJS.ReadableStream
+  private readonly stdin: Writable
+  private readonly stdout: Readable
   private readonly timeoutMs: number
   private readonly pending = new Map<number, PendingRequest>()
   private readonly notificationHandlers = new Map<string, Set<(params: unknown) => void | Promise<void>>>()
-  private readonly serverRequestHandlers = new Set<(method: string, params: unknown) => unknown | Promise<unknown>>()
+  private readonly serverRequestHandlers = new Set<(method: string, params: unknown) => unknown>()
 
   /**
    * Bind the client to the app-server child's stdio pipes. The caller (the
@@ -63,9 +64,9 @@ export class CodexRpcClient extends EventEmitter {
    */
   constructor(options: {
     /** Pipe into the child process: requests and notifications are written here. */
-    stdin: NodeJS.WritableStream
+    stdin: Writable
     /** Pipe out of the child process: responses, notifications, and requests arrive here. */
-    stdout: NodeJS.ReadableStream
+    stdout: Readable
     /** Per-request rejection deadline in milliseconds. */
     timeoutMs?: number
   }) {
@@ -143,7 +144,7 @@ export class CodexRpcClient extends EventEmitter {
    * @param handler - receives the request's \`method\` and \`params\`, returns the result.
    * @returns a disposer that unregisters the handler.
    */
-  onServerRequest(handler: (method: string, params: unknown) => unknown | Promise<unknown>): () => void {
+  onServerRequest(handler: (method: string, params: unknown) => unknown): () => void {
     this.serverRequestHandlers.add(handler)
     return () => {
       this.serverRequestHandlers.delete(handler)
@@ -182,7 +183,10 @@ export class CodexRpcClient extends EventEmitter {
   /** Write one line, waiting for \`drain\` when the pipe reports backpressure. */
   private writeLine(line: string): Promise<void> {
     return new Promise<void>((resolve) => {
-      if (this.closed || this.stdin.destroyed) return resolve()
+      if (this.closed || this.stdin.destroyed) {
+        resolve()
+        return
+      }
       const settled = (): void => {
         this.stdin.off('drain', settled)
         this.stdin.off('error', settled)
@@ -225,24 +229,25 @@ export class CodexRpcClient extends EventEmitter {
 
   /** Parse one complete line and route it by envelope discriminator; bad lines report on 'error' and are skipped. */
   private handleLine(line: string): void {
-    let message: CodexRpcRequest | CodexRpcNotification | CodexRpcResponse | CodexRpcError
+    let parsed: unknown
     try {
-      message = JSON.parse(line) as CodexRpcRequest | CodexRpcNotification | CodexRpcResponse | CodexRpcError
+      parsed = JSON.parse(line)
     } catch (error) {
       this.reportError(`malformed JSON line: ${error instanceof Error ? error.message : String(error)}`)
       return
     }
-    if (typeof message !== 'object' || message === null) {
-      this.reportError(`expected a JSON object, got ${JSON.stringify(message)}`)
+    if (typeof parsed !== 'object' || parsed === null) {
+      this.reportError(`expected a JSON object, got ${JSON.stringify(parsed)}`)
       return
     }
-    if (typeof message.method === 'string') {
-      if ('id' in message) void this.handleServerRequest(message as CodexRpcRequest)
-      else this.handleNotification(message as CodexRpcNotification)
+    const message = parsed as CodexRpcRequest | CodexRpcNotification | CodexRpcResponse | CodexRpcError
+    if ('method' in message) {
+      if ('id' in message) void this.handleServerRequest(message)
+      else this.handleNotification(message)
     } else if ('result' in message) {
-      this.handleResponse(message as CodexRpcResponse)
+      this.handleResponse(message)
     } else if ('error' in message) {
-      this.handleError(message as CodexRpcError)
+      this.handleError(message)
     } else {
       this.reportError(`unrecognized envelope: ${line}`)
     }

@@ -4,7 +4,7 @@ import { CodexRpcClient, CodexRpcClosedError } from '../src/codec.ts'
 
 /** One event-loop turn: lets synchronously emitted stream events settle before asserting. */
 function settle(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve))
+  return new Promise(resolve => setImmediate(resolve))
 }
 
 function makeClient(timeoutMs = 200): { client: CodexRpcClient; stdin: PassThrough; stdout: PassThrough } {
@@ -21,7 +21,7 @@ function makeClient(timeoutMs = 200): { client: CodexRpcClient; stdin: PassThrou
 function readWrittenLines(stdin: PassThrough): string[] {
   const lines: string[] = []
   stdin.on('data', (chunk: Buffer) => {
-    lines.push(...chunk.toString().split('\n').filter((line) => line.length > 0))
+    lines.push(...chunk.toString().split('\n').filter(line => line.length > 0))
   })
   return lines
 }
