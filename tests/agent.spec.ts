@@ -72,7 +72,7 @@ function eventsOf(agent: Agent): readonly SessionEvent[] {
 function lastData(events: readonly SessionEvent[], type: string): unknown {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const event = events[index]
-    if (event.type === type) return event.data
+    if (event !== undefined && event.type === type) return event.data
   }
   return undefined
 }
