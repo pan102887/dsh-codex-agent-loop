@@ -7,6 +7,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { CodexFactory } from './agent.ts'
+import { codexThreadProjectionDefinition } from './projection.ts'
 
 export { CodexAgent, CodexFactory, CodexInbox, CodexModel } from './agent.ts'
 export type { CodexFactoryConfig, CodexResumeAgentOptions } from './agent.ts'
@@ -14,7 +16,7 @@ export { CodexHarnessClosedError, CodexHarnessRuntime, CodexHarnessStartError } 
 export type { CodexHarnessRuntimeConfig, StartThreadOptions } from './harness.ts'
 
 export const name = 'codex-harness'
-export const inject = ['agents'] as const
+export const inject = ['agents', 'sessionProjections'] as const
 
 /** Plugin configuration: the app-server binary to drive and its approval behavior. */
 export interface Config {
@@ -22,19 +24,40 @@ export interface Config {
   codexAppServer?: string
   /** The codex home directory; empty defers to the app-server's own resolution. */
   codexHome?: string
+  /** Working directory for spawned threads; empty means the harness process directory. */
+  cwd?: string
   /** Model passed to each thread; empty defers to the app-server's configured model. */
   model?: string
   /** Approval policy applied to threads that do not set their own. */
   approvalPolicy?: 'askForApproval' | 'onFailure' | 'never'
+  /** Extra argv entries appended to the spawn command. */
+  args?: string[]
 }
 
 export const Config: z<Config> = z.object({
   codexAppServer: z.string().default('codex-app-server'),
   codexHome: z.string().default(''),
+  cwd: z.string().default(''),
   model: z.string().default(''),
   approvalPolicy: z.union(['askForApproval', 'onFailure', 'never']).default('onFailure'),
+  args: z.array(z.string()).default([]),
 })
 
-export function apply(_ctx: Context): void {
-  // TODO(step 3): register the codex AgentFactory via ctx.agents.setFactory.
+/**
+ * Register the codex thread projection and the codex AgentFactory.
+ * @param ctx - plugin context; its fiber owns both registrations.
+ * @param config - validated plugin configuration.
+ * @returns resolved once the projection is registered; the factory is registered as an effect.
+ */
+export async function apply(ctx: Context, config: Config): Promise<void> {
+  const projectionHandle = await ctx.sessionProjections.register(codexThreadProjectionDefinition)
+  const factory = new CodexFactory({
+    codexAppServer: config.codexAppServer ?? 'codex-app-server',
+    codexHome: config.codexHome || undefined,
+    cwd: config.cwd || process.cwd(),
+    model: config.model || undefined,
+    approvalPolicy: config.approvalPolicy ?? 'onFailure',
+    args: config.args,
+  }, ctx, session => projectionHandle.readerFor(session))
+  ctx.effect(() => ctx.agents.setFactory(factory), 'codexHarness.setFactory()')
 }
