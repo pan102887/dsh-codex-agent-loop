@@ -112,10 +112,9 @@ Zero-direct. The harness assembles no request and charges no tokens; the app ser
 
 Independent. The harness makes no dsh-llm request, so it creates no KV-cache entries and invalidates none; the app server's own context caching is outside the harness.
 
------
+## Known Limitations and Deferred Work
 
 <a id="known-limitations-and-deferred-work"></a>
-## Known Limitations and Deferred Work
 
 - **No harness tool routing** — the app server runs its own tools; harness tool plugins mounted beside this bridge do not execute and their tool schemas never reach the app server.
 - **Approvals delegated to the app server** — `approvalPolicy` is forwarded to `thread/start`, and harness-side approval presentation and permission presets are not consulted.

@@ -1,0 +1,61 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/codex-harness/README.md
+/:
+  en: 12da1649cecbf67a
+  zh: f4c7290da53aebd1
+/deepseek-ai-dsh-codex-harness:
+  en: ae623e5f049afecf
+  zh: 378f705519b88f12
+/deepseek-ai-dsh-codex-harness/summary:
+  en: 291ccc946f392b01
+  zh: 01cab5c4448e365a
+/deepseek-ai-dsh-codex-harness/table-of-contents:
+  en: b563e4ec4727d0de
+  zh: 44ebe7ceeda3dff6
+/deepseek-ai-dsh-codex-harness/use-this-package:
+  en: bbff250eba0f1b89
+  zh: 0a618f05cc88ee2b
+/deepseek-ai-dsh-codex-harness/use-this-package/prerequisites:
+  en: cdfdc25efb4da49b
+  zh: 94ea8c4dbbfac2d6
+/deepseek-ai-dsh-codex-harness/use-this-package/installation:
+  en: 26e002e2cf3684c6
+  zh: b632925729b637c1
+/deepseek-ai-dsh-codex-harness/use-this-package/mounting-in-cordis-yml:
+  en: d715ec0acac17c12
+  zh: 8f012ddcc48002eb
+/deepseek-ai-dsh-codex-harness/use-this-package/config:
+  en: 0c38368ce2db9f94
+  zh: e8b88452b206b5df
+/deepseek-ai-dsh-codex-harness/understand-the-implementation:
+  en: 6a5b92b3f2274dd8
+  zh: a0a44381eaaecb03
+/deepseek-ai-dsh-codex-harness/understand-the-implementation/source-map:
+  en: 06654e50764a65bf
+  zh: 1ac77101d1b76fd2
+/deepseek-ai-dsh-codex-harness/further-exploration:
+  en: b25318fe8126f025
+  zh: b7b6585a3739e93d
+/deepseek-ai-dsh-codex-harness/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange:
+  en: f1f74ad14b09bf52
+  zh: 67899fecb5c5098a
+/deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/what-the-model-sees:
+  en: b0fe7d98a66670d0
+  zh: 4c6ce2900c77e63e
+/deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/token-effect:
+  en: 8597c359593c14d1
+  zh: bb9856de03261aa0
+/deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/kv-cache-effect:
+  en: a84844bb6576d18b
+  zh: ba600248798f1171
+/deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work:
+  en: 2c086ff1b871a451
+  zh: 9e437d06d6b28331
+/deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work/dev-note:
+  en: da835f56a6801076
+  zh: b290f2c14756c31e

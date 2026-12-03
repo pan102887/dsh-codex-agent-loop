@@ -16,7 +16,7 @@ export { CodexHarnessClosedError, CodexHarnessRuntime, CodexHarnessStartError } 
 export type { CodexHarnessRuntimeConfig, StartThreadOptions } from './harness.ts'
 
 export const name = 'codex-harness'
-export const inject = ['agents', 'sessionProjections'] as const
+export const inject = ['agents', 'sessionProjections', 'sessions']
 
 /** Plugin configuration: the app-server binary to drive and its approval behavior. */
 export interface Config {
@@ -53,11 +53,11 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const projectionHandle = await ctx.sessionProjections.register(codexThreadProjectionDefinition)
   const factory = new CodexFactory({
     codexAppServer: config.codexAppServer ?? 'codex-app-server',
-    codexHome: config.codexHome || undefined,
     cwd: config.cwd || process.cwd(),
-    model: config.model || undefined,
     approvalPolicy: config.approvalPolicy ?? 'onFailure',
-    args: config.args,
+    ...(config.codexHome ? { codexHome: config.codexHome } : {}),
+    ...(config.model ? { model: config.model } : {}),
+    ...(config.args === undefined ? {} : { args: config.args }),
   }, ctx, session => projectionHandle.readerFor(session))
   ctx.effect(() => ctx.agents.setFactory(factory), 'codexHarness.setFactory()')
 }

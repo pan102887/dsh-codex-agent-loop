@@ -113,10 +113,10 @@ it('boots from cordis.yml and completes one turn through the mock app server', {
     ['@deepseek-ai/dsh-codex-harness', CodexHarness],
   ])
   await writeFile(configPath, [
-    ...modules.keys()
+    ...[...modules.keys()]
       .filter(name => name !== '@deepseek-ai/dsh-codex-harness')
       .map(name => `- name: '${name}'`),
-    `- name: '@deepseek-ai/dsh-codex-harness'`,
+    '- name: \'@deepseek-ai/dsh-codex-harness\'',
     '  config:',
     `    codexAppServer: '${process.execPath}'`,
     `    args: ['${fixturePath}']`,
