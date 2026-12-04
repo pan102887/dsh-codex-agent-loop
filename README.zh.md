@@ -26,13 +26,17 @@ kind: "package-reference"
 
 ### 前置条件
 
-OpenAI [codex-rs](https://github.com/openai/codex-rs) 发行版中的 `codex-app-server` 二进制必须可访问：既可以在 `PATH` 上以默认名称提供，也可以指向配置的 `codexAppServer` 路径。
+无需安装：本包内置了受支持平台的 gzip 压缩 `codex-app-server` 二进制（目前为 `darwin-arm64`），首次加载时自动解压到 `~/.dsh/codex-harness/bin` 并解析。其他平台请从 OpenAI [codex-rs](https://github.com/openai/codex-rs) 发行版构建 `codex-app-server` 并放入 `PATH`，或通过 `codexAppServer` 指向它。
 
 ### 安装
 
 ```sh
 pnpm add @deepseek-ai/dsh-codex-harness
 ```
+
+### 内置 app-server 二进制
+
+本包随附 `bin/codex-app-server-<platform>-<arch>.gz`，首次加载时解压到 `~/.dsh/codex-harness/bin`；在不支持的平台上，解析器回退到 `PATH` 上的 `codex-app-server` 命令。内置二进制由 [codex-rs](https://github.com/openai/codex-rs) 构建，按 Apache-2.0 许可分发；详见 [NOTICE](NOTICE) 与 [LICENSE-codex](LICENSE-codex)。
 
 ### 在 cordis.yml 中挂载
 
@@ -44,7 +48,6 @@ pnpm add @deepseek-ai/dsh-codex-harness
 
 - name: '@deepseek-ai/dsh-codex-harness'
   config:
-    codexAppServer: codex-app-server
     approvalPolicy: never
 ```
 
@@ -52,7 +55,7 @@ pnpm add @deepseek-ai/dsh-codex-harness
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `codexAppServer` | `'codex-app-server'` | 要派生的 `codex-app-server` 可执行文件名称或路径。 |
+| `codexAppServer` | `''` | 要派生的可执行文件路径或命令名；为空时优先使用内置二进制，其次使用 `PATH` 上的 `codex-app-server` 命令。 |
 | `codexHome` | `''` | 子进程使用的 codex home 目录；为空则交给 app server 自行解析。 |
 | `cwd` | `''` | 派生线程的工作目录；为空表示 harness 进程目录。 |
 | `model` | `''` | 传给每个线程的模型；为空则采用 app server 配置的模型。 |
@@ -77,7 +80,7 @@ pnpm add @deepseek-ai/dsh-codex-harness
 |---|---|
 | [`src/index.ts`](src/index.ts) | 插件入口：配置校验、投影与工厂注册。 |
 | [`src/agent.ts`](src/agent.ts) | `CodexFactory` 与 `CodexAgent`：按 Agent 派生子进程、followup 与清理。 |
-| [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`：JSON-RPC 线程启动/恢复、轮次与增量流。 |
+| [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`：JSON-RPC 线程启动/恢复、轮次、增量流与内置二进制解析。 |
 | [`src/codec.ts`](src/codec.ts) | stdio 链路的换行分隔 JSON-RPC 帧处理。 |
 | [`src/projection.ts`](src/projection.ts) | 基于 `codex-harness/thread/started` 的 `codexThread` Session 投影。 |
 
@@ -118,7 +121,7 @@ harness 不编写任何自有提示词：每次 followup 都原样转发给 app 
 
 - **不提供 harness 工具路由** — 工具由 app server 自行运行；与本桥接并排挂载的 harness 工具插件不会执行，其工具 schema 也不会送达 app server。
 - **审批委托给 app server** — `approvalPolicy` 被转发到 `thread/start`，harness 侧的审批呈现与权限预设不会被查询。
-- **依赖 `codex-app-server` 二进制** — 没有 OpenAI codex-rs 的 `codex-app-server` 可执行文件时本桥接不可用；没有内置回退或 harness 侧替代。
+- **内置二进制仅覆盖一个平台** — 只有 `darwin-arm64` 随附内置二进制；其他平台需从 codex-rs 构建或安装 `codex-app-server`，并通过 `codexAppServer` 指向它。
 - **实验状态** — 本包是评估中的能力，没有产品支持承诺；其协议与事件可能变更。
 - **不集成压缩或上下文服务** — harness 压缩与请求上下文插件不运行；上下文窗口与压缩由 app server 自行管理。
 

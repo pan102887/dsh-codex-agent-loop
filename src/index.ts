@@ -7,8 +7,12 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { CodexFactory } from './agent.ts'
 import { codexThreadProjectionDefinition } from './projection.ts'
+import { inflateBundledBinary, resolveCodexAppServerPath } from './harness.ts'
 
 export { CodexAgent, CodexFactory, CodexInbox, CodexModel } from './agent.ts'
 export type { CodexFactoryConfig, CodexResumeAgentOptions } from './agent.ts'
@@ -20,7 +24,7 @@ export const inject = ['agents', 'sessionProjections', 'sessions']
 
 /** Plugin configuration: the app-server binary to drive and its approval behavior. */
 export interface Config {
-  /** The \`codex-app-server\` executable name or path to spawn. */
+  /** Executable path or command name; empty auto-resolves the bundled binary, then the PATH command. */
   codexAppServer?: string
   /** The codex home directory; empty defers to the app-server's own resolution. */
   codexHome?: string
@@ -35,7 +39,7 @@ export interface Config {
 }
 
 export const Config: z<Config> = z.object({
-  codexAppServer: z.string().default('codex-app-server'),
+  codexAppServer: z.string().default(''),
   codexHome: z.string().default(''),
   cwd: z.string().default(''),
   model: z.string().default(''),
@@ -51,8 +55,13 @@ export const Config: z<Config> = z.object({
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const projectionHandle = await ctx.sessionProjections.register(codexThreadProjectionDefinition)
+  const packageRoot = dirname(fileURLToPath(new URL('../', import.meta.url)))
+  const binDir = join(packageRoot, 'bin')
+  const cacheDir = join(homedir(), '.dsh', 'codex-harness', 'bin')
+  if (!config.codexAppServer) inflateBundledBinary(binDir, cacheDir)
+  const codexAppServer = resolveCodexAppServerPath(config.codexAppServer, binDir, cacheDir)
   const factory = new CodexFactory({
-    codexAppServer: config.codexAppServer ?? 'codex-app-server',
+    codexAppServer,
     cwd: config.cwd || process.cwd(),
     approvalPolicy: config.approvalPolicy ?? 'onFailure',
     ...(config.codexHome ? { codexHome: config.codexHome } : {}),

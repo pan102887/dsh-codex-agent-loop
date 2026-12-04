@@ -26,13 +26,17 @@ English | [中文](README.zh.md)
 
 ### Prerequisites
 
-The `codex-app-server` binary from the OpenAI [codex-rs](https://github.com/openai/codex-rs) release must be reachable, either on `PATH` under the default name or at the configured `codexAppServer` path.
+Nothing to install: the package bundles a gzip-compressed `codex-app-server` binary for supported platforms (currently `darwin-arm64`), inflates it into `~/.dsh/codex-harness/bin` on first load, and resolves it automatically. On other platforms, build `codex-app-server` from the OpenAI [codex-rs](https://github.com/openai/codex-rs) release and put it on `PATH`, or point `codexAppServer` at it.
 
 ### Installation
 
 ```sh
 pnpm add @deepseek-ai/dsh-codex-harness
 ```
+
+### Bundled app-server binary
+
+The package ships `bin/codex-app-server-<platform>-<arch>.gz` and inflates it into `~/.dsh/codex-harness/bin` on first load; on an unsupported platform the resolver falls back to the `codex-app-server` command on `PATH`. The bundled binary is built from [codex-rs](https://github.com/openai/codex-rs) and is Apache-2.0 licensed; see [NOTICE](NOTICE) and [LICENSE-codex](LICENSE-codex).
 
 ### Mounting in cordis.yml
 
@@ -44,7 +48,6 @@ A profile that drops `dsh-agent-loop` and mounts the bridge:
 
 - name: '@deepseek-ai/dsh-codex-harness'
   config:
-    codexAppServer: codex-app-server
     approvalPolicy: never
 ```
 
@@ -52,7 +55,7 @@ A profile that drops `dsh-agent-loop` and mounts the bridge:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `codexAppServer` | `'codex-app-server'` | The `codex-app-server` executable name or path to spawn. |
+| `codexAppServer` | `''` | Executable path or command name to spawn; empty prefers the bundled binary, then the `codex-app-server` command on `PATH`. |
 | `codexHome` | `''` | The codex home directory for the child; empty defers to the app server's own resolution. |
 | `cwd` | `''` | Working directory for spawned threads; empty means the harness process directory. |
 | `model` | `''` | Model passed to each thread; empty defers to the app server's configured model. |
@@ -77,7 +80,7 @@ The plugin replaces the agent loop: `apply` registers a `CodexFactory` with `ctx
 |---|---|
 | [`src/index.ts`](src/index.ts) | Plugin entry: config validation, projection and factory registration. |
 | [`src/agent.ts`](src/agent.ts) | `CodexFactory` and `CodexAgent`: per-agent child spawn, followups, and teardown. |
-| [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`: JSON-RPC thread start/resume, turns, and delta streaming. |
+| [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`: JSON-RPC thread start/resume, turns, delta streaming, and bundled-binary resolution. |
 | [`src/codec.ts`](src/codec.ts) | Newline-delimited JSON-RPC framing for the stdio link. |
 | [`src/projection.ts`](src/projection.ts) | The `codexThread` session projection over `codex-harness/thread/started`. |
 
@@ -118,7 +121,7 @@ Independent. The harness makes no dsh-llm request, so it creates no KV-cache ent
 
 - **No harness tool routing** — the app server runs its own tools; harness tool plugins mounted beside this bridge do not execute and their tool schemas never reach the app server.
 - **Approvals delegated to the app server** — `approvalPolicy` is forwarded to `thread/start`, and harness-side approval presentation and permission presets are not consulted.
-- **Requires the `codex-app-server` binary** — the bridge is unusable without an OpenAI codex-rs `codex-app-server` executable; there is no built-in fallback or harness-side substitute.
+- **Bundled binary covers one platform** — only `darwin-arm64` ships bundled; other platforms must build or install `codex-app-server` from codex-rs and point `codexAppServer` at it.
 - **Experimental status** — the package is an evaluated capability without a product-support commitment; its protocol and events may change.
 - **No compaction or context-service integration** — harness compaction and request-context plugins do not run; the app server owns its own context window and compaction.
 

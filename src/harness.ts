@@ -1,5 +1,8 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
+import { gunzipSync } from 'node:zlib'
 import { CodexRpcClient } from './codec.ts'
 import type { InitializeParams, ThreadInfo, ThreadStartResponse, Turn, TurnStartResponse } from './types.ts'
 
@@ -19,12 +22,69 @@ export class CodexHarnessClosedError extends Error {
   }
 }
 
+/**
+ * Resolve the codex app server executable to spawn.
+ * An explicit override is used verbatim; otherwise the bundled binary is
+ * preferred: the platform-qualified name inside `binDir`, then the inflated
+ * copy inside `cacheDir`, then the plain name inside `binDir`, and the
+ * `codex-app-server` command on PATH is the final fallback.
+ * @param override - configured executable path or name, or undefined for auto-resolution.
+ * @param binDir - directory holding the bundled app-server binaries.
+ * @param cacheDir - directory holding inflated bundled binaries.
+ * @returns The executable path or command name passed to spawn.
+ */
+export function resolveCodexAppServerPath(override: string | undefined, binDir: string, cacheDir: string): string {
+  if (override !== undefined && override !== '') return override
+  const platformName = 'codex-app-server-' + process.platform + '-' + process.arch
+  const bundledName = join(binDir, platformName)
+  if (existsSync(bundledName)) return bundledName
+  const inflatedName = join(cacheDir, platformName)
+  if (existsSync(inflatedName)) return inflatedName
+  const plainName = join(binDir, 'codex-app-server')
+  if (existsSync(plainName)) return plainName
+  return 'codex-app-server'
+}
+
+/**
+ * Inflate the gzip-compressed bundled app-server binary into `cacheDir`.
+ * The inflation runs once: an existing destination is returned untouched.
+ * @param binDir - directory holding the `.gz` packaged binary.
+ * @param cacheDir - directory receiving the inflated executable.
+ * @returns The inflated executable path, or undefined when no compressed
+ * binary is packaged for this platform.
+ * @throws CodexHarnessStartError when the archive is unreadable or the
+ * destination cannot be written.
+ */
+export function inflateBundledBinary(binDir: string, cacheDir: string): string | undefined {
+  const platformName = 'codex-app-server-' + process.platform + '-' + process.arch
+  const source = join(binDir, platformName + '.gz')
+  if (!existsSync(source)) return undefined
+  const destination = join(cacheDir, platformName)
+  if (existsSync(destination)) return destination
+  const staging = `${destination}.tmp-${process.pid}`
+  try {
+    mkdirSync(cacheDir, { recursive: true })
+    writeFileSync(staging, gunzipSync(readFileSync(source)), { mode: 0o755 })
+    renameSync(staging, destination)
+    return destination
+  } catch (error: unknown) {
+    try {
+      rmSync(staging, { force: true })
+    } catch (_cleanupError: unknown) {
+      // keep the original failure; a leftover staging file is inert to resolution
+    }
+    throw new CodexHarnessStartError(
+      `failed to inflate the bundled codex app server: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    )
+  }
+}
 /** Child process shape for stdio ['pipe', 'pipe', 'inherit']: no stderr stream. */
 type CodexChild = ChildProcessByStdio<Writable, Readable, null>
 
 /** Runtime configuration for one codex app server child process. */
 export interface CodexHarnessRuntimeConfig {
-  /** Absolute path to the codex app server executable. */
+  /** Path or command name of the codex app server executable. */
   codexAppServer: string
   /** Optional CODEX_HOME value exported to the child environment. */
   codexHome?: string
