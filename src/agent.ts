@@ -38,8 +38,8 @@ export interface CodexFactoryConfig {
   cwd?: string
   /** Default model requested for new threads. */
   model?: string
-  /** Approval policy forwarded to thread/start. */
-  approvalPolicy: 'askForApproval' | 'onFailure' | 'never'
+  /** Approval policy forwarded verbatim to thread/start; wire values follow the app-server enum. */
+  approvalPolicy: 'never' | 'on-request' | 'untrusted'
   /** Extra argv entries for the child. */
   args?: string[]
 }
@@ -608,7 +608,7 @@ export class CodexAgent implements Agent {
       if (delta !== undefined) this.activeTurnText += delta
     })
     // Settle the active turn with the server-reported final status. The
-    // params accept either { thread_id, turn } or a bare Turn record.
+    // params accept either { threadId, turn } or a bare Turn record.
     this.harness.client.onNotification('turn/completed', (params: unknown) => {
       const turn = readTurn(params)
       if (turn === undefined) return
@@ -861,7 +861,7 @@ function readDelta(params: unknown): string | undefined {
   return undefined
 }
 
-/** Read a Turn from a turn/completed payload: { thread_id, turn } or bare Turn. */
+/** Read a Turn from a turn/completed payload: { threadId, turn } or bare Turn. */
 function readTurn(params: unknown): Turn | undefined {
   if (typeof params !== 'object' || params === null) return undefined
   if ('turn' in params && typeof params.turn === 'object' && params.turn !== null) {

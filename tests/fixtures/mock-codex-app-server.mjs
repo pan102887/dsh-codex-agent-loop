@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Minimal codex app server mock: newline-delimited JSON-RPC over stdio.
+// Minimal codex app server mock: newline-delimited JSON over stdio.
 // Honors MOCK_TURN_DELAY_MS (delay before the turn/start response) and
 // appends a thread/resume trace to the file named by MOCK_LOG.
 import { appendFileSync } from 'node:fs'
@@ -19,19 +19,14 @@ const log = (line) => {
   if (path !== undefined) appendFileSync(path, line + '\n')
 }
 
-const now = () => Math.floor(Date.now() / 1000)
-
-const thread = (id, cwd) => ({
+const thread = (id) => ({
   id,
-  session_id: 'test-session-1',
+  sessionId: 'test-session-1',
   preview: '',
   ephemeral: false,
-  model_provider: PROVIDER,
+  modelProvider: PROVIDER,
   model: MODEL,
-  cwd,
-  created_at: now(),
-  updated_at: now(),
-  status: 'ready',
+  historyMode: 'default',
 })
 
 const send = (payload) => {
@@ -70,54 +65,54 @@ const handle = async (line) => {
   const { id, method, params } = message
   if (method === 'initialize') {
     reply(id, {
-      user_agent: USER_AGENT,
-      codex_home: CODE_HOME,
-      platform_family: 'mock',
-      platform_os: 'mock',
+      userAgent: USER_AGENT,
+      codexHome: CODE_HOME,
+      platformFamily: 'mock',
+      platformOs: 'mock',
     })
     return
   }
   if (method === 'thread/start') {
     threadCwd = params?.cwd ?? ''
     reply(id, {
-      thread: thread('test-thread-1', threadCwd),
+      thread: thread('test-thread-1'),
       model: MODEL,
-      model_provider: PROVIDER,
+      modelProvider: PROVIDER,
       cwd: threadCwd,
-      approval_policy: params?.approval_policy ?? 'onFailure',
+      approvalPolicy: params?.approvalPolicy ?? 'never',
     })
     return
   }
   if (method === 'thread/resume') {
-    const threadId = String(params?.thread_id ?? 'test-thread-1')
-    log(`thread/resume thread_id=${threadId}`)
+    const threadId = String(params?.threadId ?? 'test-thread-1')
+    log('thread/resume threadId=' + threadId)
     reply(id, {
-      thread: thread(threadId, threadCwd),
+      thread: thread(threadId),
       model: MODEL,
-      model_provider: PROVIDER,
+      modelProvider: PROVIDER,
       cwd: threadCwd,
-      approval_policy: 'onFailure',
+      approvalPolicy: 'never',
     })
     return
   }
   if (method === 'turn/start') {
     await delay()
-    reply(id, { turn: { id: 'turn-1', status: 'inProgress', items: [] } })
-    const threadId = String(params?.thread_id ?? 'test-thread-1')
-    send({ method: 'item/agentMessage/delta', params: { thread_id: threadId, turn_id: 'turn-1', delta: 'hello ' } })
-    send({ method: 'item/agentMessage/delta', params: { thread_id: threadId, turn_id: 'turn-1', delta: 'from codex' } })
+    reply(id, { turn: { id: 'turn-1', status: 'inProgress', items: [], itemsView: 'notLoaded' } })
+    const threadId = String(params?.threadId ?? 'test-thread-1')
+    send({ method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn-1', itemId: 'item-1', delta: 'hello ' } })
+    send({ method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn-1', itemId: 'item-1', delta: 'from codex' } })
     send({
       method: 'turn/completed',
-      params: { thread_id: threadId, turn: { id: 'turn-1', status: 'completed', items: [] } },
+      params: { threadId, turn: { id: 'turn-1', status: 'completed', items: [] } },
     })
     return
   }
   if (method === 'turn/interrupt') {
-    const threadId = String(params?.thread_id ?? 'test-thread-1')
+    const threadId = String(params?.threadId ?? 'test-thread-1')
     reply(id, {})
     send({
       method: 'turn/completed',
-      params: { thread_id: threadId, turn: { id: 'turn-1', status: 'interrupted', items: [] } },
+      params: { threadId, turn: { id: 'turn-1', status: 'interrupted', items: [] } },
     })
     return
   }

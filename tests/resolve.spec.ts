@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { CodexHarnessStartError, inflateBundledBinary, resolveCodexAppServerPath } from '../src/harness.ts'
+import { CodexHarnessStartError, inflateBundledBinary, inflateBundledCodeModeHost, resolveCodexAppServerPath } from '../src/harness.ts'
 
 const platformName = 'codex-app-server-' + process.platform + '-' + process.arch
+const hostPlatformName = 'codex-code-mode-host-' + process.platform + '-' + process.arch
 
 describe('resolveCodexAppServerPath', () => {
   it('returns an explicit override verbatim', () => {
@@ -102,6 +103,58 @@ describe('inflateBundledBinary', () => {
     try {
       await writeFile(join(dir, platformName + '.gz'), 'not gzip data')
       expect(() => inflateBundledBinary(dir, join(dir, 'cache'))).toThrow(CodexHarnessStartError)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('inflateBundledCodeModeHost', () => {
+  it('inflates the host archive under its fixed sibling name', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-host-inflate-'))
+    try {
+      const cacheDir = join(dir, 'cache')
+      const payload = '#!/bin/sh\necho host\n'
+      await writeFile(join(dir, hostPlatformName + '.gz'), gzipSync(payload))
+      const destination = inflateBundledCodeModeHost(dir, cacheDir)
+      if (destination === undefined) throw new Error('expected the bundled code-mode host to inflate')
+      expect(destination).toBe(join(cacheDir, 'codex-code-mode-host'))
+      expect(await readFile(destination, 'utf8')).toBe(payload)
+      expect(statSync(destination).mode & 0o777).toBe(0o755)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('reuses an existing host copy without re-inflating', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-host-inflate-'))
+    try {
+      const cacheDir = join(dir, 'cache')
+      await writeFile(join(dir, hostPlatformName + '.gz'), gzipSync('original'))
+      const destination = inflateBundledCodeModeHost(dir, cacheDir)
+      if (destination === undefined) throw new Error('expected the bundled code-mode host to inflate')
+      await writeFile(destination, 'replaced')
+      expect(inflateBundledCodeModeHost(dir, cacheDir)).toBe(destination)
+      expect(await readFile(destination, 'utf8')).toBe('replaced')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns undefined when no host archive is packaged', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-host-inflate-'))
+    try {
+      expect(inflateBundledCodeModeHost(dir, join(dir, 'cache'))).toBeUndefined()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('fails loudly on a corrupt host archive', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'codex-host-inflate-'))
+    try {
+      await writeFile(join(dir, hostPlatformName + '.gz'), 'not gzip data')
+      expect(() => inflateBundledCodeModeHost(dir, join(dir, 'cache'))).toThrow(CodexHarnessStartError)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

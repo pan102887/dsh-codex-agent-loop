@@ -63,26 +63,26 @@ export interface ClientInfo {
 /** Parameters of the \`initialize\` request. */
 export interface InitializeParams {
   /** Client identity, required by the server handshake. */
-  client_info: ClientInfo
+  clientInfo: ClientInfo
   /** Optional capability flags negotiated during the handshake. */
   capabilities?: {
     /** Whether this client can provide human approval for server requests. */
-    required_human_approval?: boolean
+    requiredHumanApproval?: boolean
     /** Whether this client enables experimental API surfaces. */
-    experimental_api?: boolean
+    experimentalApi?: boolean
   }
 }
 
 /** Response payload of \`initialize\`: server identity and environment facts. */
 export interface InitializeResponse {
   /** The server's user-agent string. */
-  user_agent: string
+  userAgent: string
   /** The codex home directory the server resolved. */
-  codex_home: string
+  codexHome: string
   /** The server's platform family. */
-  platform_family: string
+  platformFamily: string
   /** The server's platform operating system. */
-  platform_os: string
+  platformOs: string
 }
 
 /** Parameters of the \`thread/start\` request; every field is optional. */
@@ -92,13 +92,13 @@ export interface ThreadStartParams {
   /** Model to bind to the thread. */
   model?: string
   /** Model provider to bind to the thread. */
-  model_provider?: string
+  modelProvider?: string
   /** Whether the thread is ephemeral rather than persisted. */
   ephemeral?: boolean
-  /** Approval policy for the thread's tool calls. */
-  approval_policy?: 'askForApproval' | 'onFailure' | 'never'
+  /** Approval policy for the thread's tool calls; wire values follow the app-server enum. */
+  approvalPolicy?: 'never' | 'on-request' | 'untrusted'
   /** Base instructions prepended to every turn in the thread. */
-  base_instructions?: string
+  baseInstructions?: string
 }
 
 /** Response payload of \`thread/start\`. */
@@ -108,11 +108,11 @@ export interface ThreadStartResponse {
   /** The model resolved for the thread. */
   model: string
   /** The model provider resolved for the thread. */
-  model_provider: string
+  modelProvider: string
   /** The working directory resolved for the thread. */
   cwd: string
   /** The approval policy resolved for the thread. */
-  approval_policy: string
+  approvalPolicy: string
 }
 
 /** Metadata the server reports for one conversation thread. */
@@ -120,31 +120,25 @@ export interface ThreadInfo {
   /** Server-assigned thread id. */
   id: string
   /** Session id pairing this thread with its persistence record. */
-  session_id: string
+  sessionId?: string
   /** Short human-readable preview of the thread's content. */
-  preview: string
+  preview?: string
   /** Whether the thread is ephemeral. */
-  ephemeral: boolean
+  ephemeral?: boolean
   /** The thread's model provider. */
-  model_provider: string
+  modelProvider?: string
   /** The thread's model, or null when unset. */
   model: string | null
-  /** The thread's working directory. */
-  cwd: string
-  /** Unix milliseconds at thread creation. */
-  created_at: number
-  /** Unix milliseconds at the thread's last update. */
-  updated_at: number
-  /** Server-reported thread status string. */
-  status: string
+  /** How the server stores the thread's history. */
+  historyMode?: string
 }
 
 /** Parameters of the \`turn/start\` request. */
 export interface TurnStartParams {
   /** The thread this turn runs in. */
-  thread_id: string
+  threadId: string
   /** The turn's user input; text blocks carry the prompt. */
-  input: Array<{ type: 'text'; text: string; text_elements?: unknown[] }>
+  input: Array<{ type: 'text'; text: string; textElements?: unknown[] }>
   /** Optional working-directory override for this turn. */
   cwd?: string
 }
@@ -160,39 +154,39 @@ export interface Turn {
   /** Server-assigned turn id. */
   id: string
   /** The root turn this turn continues, or null for a root turn. */
-  root_turn_id?: string | null
-  /** The turn's items; the wire representation follows \`items_view\`. */
+  rootTurnId?: string | null
+  /** The turn's items; the wire representation follows \`itemsView\`. */
   items: unknown[]
   /** How much of \`items\` this snapshot carries. */
-  items_view?: 'notLoaded' | 'summary' | 'full'
+  itemsView?: 'notLoaded' | 'summary' | 'full'
   /** The turn's lifecycle status. */
   status: TurnStatus
   /** Turn failure detail when \`status\` is \`failed\`, null otherwise. */
   error?: { message: string } | null
-  /** Unix milliseconds at turn start, or null when unknown. */
-  started_at?: number | null
-  /** Unix milliseconds at turn completion, or null when unfinished. */
-  completed_at?: number | null
+  /** Unix seconds at turn start, or null when unknown. */
+  startedAt?: number | null
+  /** Unix seconds at turn completion, or null when unfinished. */
+  completedAt?: number | null
   /** Turn wall-clock duration in milliseconds, or null when unknown. */
-  duration_ms?: number | null
+  durationMs?: number | null
 }
 
 /** Parameters of the \`turn/steer\` request. */
 export interface TurnSteerParams {
   /** The thread whose running turn is steered. */
-  thread_id: string
+  threadId: string
   /** Replacement user input for the steered turn. */
   input: Array<{ type: 'text'; text: string }>
   /** The turn id the server expected to be running; a mismatch rejects the steer. */
-  expected_turn_id: string
+  expectedTurnId: string
 }
 
 /** Parameters of the \`turn/interrupt\` request. */
 export interface TurnInterruptParams {
   /** The thread whose running turn is interrupted. */
-  thread_id: string
+  threadId: string
   /** The turn to interrupt. */
-  turn_id: string
+  turnId: string
 }
 
 /** Lifecycle status values the server reports for a turn. */

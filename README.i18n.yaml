@@ -18,20 +18,20 @@
   en: bbff250eba0f1b89
   zh: 0a618f05cc88ee2b
 /deepseek-ai-dsh-codex-harness/use-this-package/prerequisites:
-  en: 464558c87aeb8612
-  zh: 0258efa27f95844d
+  en: 239c04df7aa57ecd
+  zh: 71b57ce7a700c7c6
 /deepseek-ai-dsh-codex-harness/use-this-package/installation:
   en: 26e002e2cf3684c6
   zh: b632925729b637c1
-/deepseek-ai-dsh-codex-harness/use-this-package/bundled-app-server-binary:
-  en: 00d0936473f3e21f
-  zh: 69e6999b135bda9e
+/deepseek-ai-dsh-codex-harness/use-this-package/bundled-binaries:
+  en: 0b2037d6ddd6020b
+  zh: b19f1b10202f39aa
 /deepseek-ai-dsh-codex-harness/use-this-package/mounting-in-cordis-yml:
   en: d715ec0acac17c12
   zh: 8f012ddcc48002eb
 /deepseek-ai-dsh-codex-harness/use-this-package/config:
-  en: 1a300cc0f20d2dcc
-  zh: b5123bf6d6e87781
+  en: 53a59a14f93ce9ac
+  zh: 6bba7ffcc9f7d1fc
 /deepseek-ai-dsh-codex-harness/understand-the-implementation:
   en: 6a5b92b3f2274dd8
   zh: a0a44381eaaecb03
@@ -57,8 +57,8 @@
   en: a84844bb6576d18b
   zh: ba600248798f1171
 /deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work:
-  en: 5992067bccb31bc3
-  zh: 98e636d53f23dbb4
+  en: 459d3e096fde53d3
+  zh: dd7d6f8f52596c95
 /deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work/dev-note:
   en: da835f56a6801076
   zh: b290f2c14756c31e

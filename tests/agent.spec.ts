@@ -37,7 +37,7 @@ async function setup(options: { delayMs?: number } = {}): Promise<Env> {
     codexAppServer: process.execPath,
     args: [fixturePath],
     cwd: process.cwd(),
-    approvalPolicy: 'onFailure',
+    approvalPolicy: 'never',
   }, ctx, session => projectionHandle.readerFor(session))
   ctx.agents.setFactory(factory)
   onTestFinished(() => {
@@ -154,7 +154,7 @@ describe('CodexAgent', () => {
     await first.dispose()
 
     const second = await env.factory.resume(env.ctx, { resumeSessionId: SessionId('agent-d'), seed })
-    expect(readFileSync(env.logPath, 'utf8')).toContain('thread/resume thread_id=test-thread-1')
+    expect(readFileSync(env.logPath, 'utf8')).toContain('thread/resume threadId=test-thread-1')
     const events = eventsOf(second.agent)
     expect(events.filter(event => event.type === 'codex-harness/thread/started').length).toBe(2)
     const started = lastData(events, 'codex-harness/thread/started') as { threadId: string }

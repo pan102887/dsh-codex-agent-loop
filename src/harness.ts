@@ -57,9 +57,33 @@ export function resolveCodexAppServerPath(override: string | undefined, binDir: 
  */
 export function inflateBundledBinary(binDir: string, cacheDir: string): string | undefined {
   const platformName = 'codex-app-server-' + process.platform + '-' + process.arch
-  const source = join(binDir, platformName + '.gz')
+  return inflateArchive(platformName + '.gz', platformName, binDir, cacheDir)
+}
+
+/**
+ * Inflate the gzip-compressed bundled code-mode host into `cacheDir`.
+ * The app server spawns this helper as a sibling of its own executable, so
+ * the inflated copy keeps the fixed name `codex-code-mode-host`.
+ * @param binDir - directory holding the `.gz` packaged binary.
+ * @param cacheDir - directory receiving the inflated executable.
+ * @returns The inflated executable path, or undefined when no compressed
+ * binary is packaged for this platform.
+ * @throws CodexHarnessStartError when the archive is unreadable or the
+ * destination cannot be written.
+ */
+export function inflateBundledCodeModeHost(binDir: string, cacheDir: string): string | undefined {
+  return inflateArchive(
+    'codex-code-mode-host-' + process.platform + '-' + process.arch + '.gz',
+    'codex-code-mode-host',
+    binDir,
+    cacheDir,
+  )
+}
+
+function inflateArchive(archiveName: string, destinationName: string, binDir: string, cacheDir: string): string | undefined {
+  const source = join(binDir, archiveName)
   if (!existsSync(source)) return undefined
-  const destination = join(cacheDir, platformName)
+  const destination = join(cacheDir, destinationName)
   if (existsSync(destination)) return destination
   const staging = `${destination}.tmp-${process.pid}`
   try {
@@ -74,7 +98,7 @@ export function inflateBundledBinary(binDir: string, cacheDir: string): string |
       // keep the original failure; a leftover staging file is inert to resolution
     }
     throw new CodexHarnessStartError(
-      `failed to inflate the bundled codex app server: ${error instanceof Error ? error.message : String(error)}`,
+      `failed to inflate the bundled ${destinationName}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }
@@ -92,8 +116,8 @@ export interface CodexHarnessRuntimeConfig {
   cwd: string
   /** Model to request for new threads. */
   model?: string
-  /** Approval policy forwarded to thread/start. */
-  approvalPolicy: 'askForApproval' | 'onFailure' | 'never'
+  /** Approval policy forwarded verbatim to thread/start; wire values follow the app-server enum. */
+  approvalPolicy: 'never' | 'on-request' | 'untrusted'
   /** Extra argv entries passed after the executable path. */
   args?: string[]
 }
@@ -174,8 +198,8 @@ export class CodexHarnessRuntime {
     })
     try {
       const initialize: InitializeParams = {
-        client_info: { name: 'dsh-codex-harness', version: '0.2.2-rc.1' },
-        capabilities: { experimental_api: false },
+        clientInfo: { name: 'dsh-codex-harness', version: '0.2.2-rc.1' },
+        capabilities: { experimentalApi: false },
       }
       await Promise.race([client.request('initialize', initialize), spawnFailure])
       client.notify('initialized')
@@ -205,8 +229,8 @@ export class CodexHarnessRuntime {
       ...(options.cwd !== undefined ? { cwd: options.cwd } : { cwd: this.config.cwd }),
       ...(this.config.model ? { model: this.config.model } : {}),
       ephemeral: false,
-      approval_policy: this.config.approvalPolicy,
-      ...(options.baseInstructions !== undefined ? { base_instructions: options.baseInstructions } : {}),
+      approvalPolicy: this.config.approvalPolicy,
+      ...(options.baseInstructions !== undefined ? { baseInstructions: options.baseInstructions } : {}),
     }
     const response = (await this.client.request('thread/start', params)) as ThreadStartResponse
     this._thread = response.thread
@@ -220,7 +244,7 @@ export class CodexHarnessRuntime {
    */
   async resumeThread(threadId: string): Promise<ThreadInfo> {
     this.assertOpen()
-    const response = (await this.client.request('thread/resume', { thread_id: threadId })) as ThreadStartResponse
+    const response = (await this.client.request('thread/resume', { threadId })) as ThreadStartResponse
     this._thread = response.thread
     return response.thread
   }
@@ -234,7 +258,7 @@ export class CodexHarnessRuntime {
     this.assertOpen()
     const thread = this.requireThread()
     const response = (await this.client.request('turn/start', {
-      thread_id: thread.id,
+      threadId: thread.id,
       input: [{ type: 'text', text: input }],
     })) as TurnStartResponse
     return response.turn
@@ -248,7 +272,7 @@ export class CodexHarnessRuntime {
   async interrupt(turnId: string): Promise<void> {
     this.assertOpen()
     const thread = this.requireThread()
-    await this.client.request('turn/interrupt', { thread_id: thread.id, turn_id: turnId })
+    await this.client.request('turn/interrupt', { threadId: thread.id, turnId })
   }
 
   /**
@@ -280,8 +304,11 @@ export class CodexHarnessRuntime {
 
   private installServerRequestFallback(client: CodexRpcClient): void {
     client.onServerRequest((method: string) => {
+      // A 'never' policy means the human opted out of approvals; anything
+      // that still arrives is approved. Approval-requesting policies fail
+      // closed: v1 has no presentation wiring to ask the human.
       if (method.includes('approval')) {
-        return { decision: this.config.approvalPolicy === 'askForApproval' ? 'approve' : 'deny' }
+        return { decision: this.config.approvalPolicy === 'never' ? 'approve' : 'deny' }
       }
       // No handler can produce a meaningful result for other server
       // requests; deny-shape is the safest honest fallback.

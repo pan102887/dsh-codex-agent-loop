@@ -1,6 +1,7 @@
 # NOTICE
 
-This package bundles a `codex-app-server` binary under `bin/`, built from the
-openai/codex codex-rs workspace (https://github.com/openai/codex), Apache-2.0.
+This package bundles `codex-app-server` and `codex-code-mode-host` binaries
+under `bin/`, built from the openai/codex codex-rs workspace
+(https://github.com/openai/codex), Apache-2.0.
 The full Apache-2.0 license text is reproduced in LICENSE-codex.
 The plugin source code in this package is MIT licensed (see package.json).

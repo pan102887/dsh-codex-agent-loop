@@ -26,7 +26,7 @@ kind: "package-reference"
 
 ### 前置条件
 
-无需安装：本包内置了受支持平台的 gzip 压缩 `codex-app-server` 二进制（目前为 `darwin-arm64`），首次加载时自动解压到 `~/.dsh/codex-harness/bin` 并解析。其他平台请从 OpenAI [codex-rs](https://github.com/openai/codex-rs) 发行版构建 `codex-app-server` 并放入 `PATH`，或通过 `codexAppServer` 指向它。
+无需安装：本包内置了受支持平台的 gzip 压缩 `codex-app-server` 与 `codex-code-mode-host` 二进制（目前为 `darwin-arm64`），首次加载时自动解压到 `~/.dsh/codex-harness/bin` 并解析。其他平台请从 OpenAI [codex-rs](https://github.com/openai/codex-rs) 发行版构建 `codex-app-server` 并放入 `PATH`，或通过 `codexAppServer` 指向它。
 
 ### 安装
 
@@ -34,9 +34,9 @@ kind: "package-reference"
 pnpm add @deepseek-ai/dsh-codex-harness
 ```
 
-### 内置 app-server 二进制
+### 内置二进制
 
-本包随附 `bin/codex-app-server-<platform>-<arch>.gz`，首次加载时解压到 `~/.dsh/codex-harness/bin`；在不支持的平台上，解析器回退到 `PATH` 上的 `codex-app-server` 命令。内置二进制由 [codex-rs](https://github.com/openai/codex-rs) 构建，按 Apache-2.0 许可分发；详见 [NOTICE](NOTICE) 与 [LICENSE-codex](LICENSE-codex)。
+本包随附 `bin/codex-app-server-<platform>-<arch>.gz` 与 `bin/codex-code-mode-host-<platform>-<arch>.gz`，首次加载时一并解压到 `~/.dsh/codex-harness/bin`；在不支持的平台上，解析器回退到 `PATH` 上的 `codex-app-server` 命令。app server 会在自身可执行文件旁以固定名称拉起 `codex-code-mode-host` 来执行 shell 工具，因此该二进制按该名称解压。内置二进制由 [codex-rs](https://github.com/openai/codex-rs) 构建，按 Apache-2.0 许可分发；详见 [NOTICE](NOTICE) 与 [LICENSE-codex](LICENSE-codex)。
 
 ### 在 cordis.yml 中挂载
 
@@ -59,7 +59,7 @@ pnpm add @deepseek-ai/dsh-codex-harness
 | `codexHome` | `''` | 子进程使用的 codex home 目录；为空则交给 app server 自行解析。 |
 | `cwd` | `''` | 派生线程的工作目录；为空表示 harness 进程目录。 |
 | `model` | `''` | 传给每个线程的模型；为空则采用 app server 配置的模型。 |
-| `approvalPolicy` | `'onFailure'` | 应用于线程的审批策略：`askForApproval`、`onFailure` 或 `never`。 |
+| `approvalPolicy` | `'never'` | 应用于线程的审批策略：`never`、`on-request` 或 `untrusted`（app-server 枚举的线上取值）。 |
 | `args` | `[]` | 追加到 spawn 命令的额外 argv 项。 |
 
 生成式[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-codex-harness)是每个可接受字段的权威来源。
@@ -120,8 +120,8 @@ harness 不编写任何自有提示词：每次 followup 都原样转发给 app 
 <a id="known-limitations-and-deferred-work"></a>
 
 - **不提供 harness 工具路由** — 工具由 app server 自行运行；与本桥接并排挂载的 harness 工具插件不会执行，其工具 schema 也不会送达 app server。
-- **审批委托给 app server** — `approvalPolicy` 被转发到 `thread/start`，harness 侧的审批呈现与权限预设不会被查询。
-- **内置二进制仅覆盖一个平台** — 只有 `darwin-arm64` 随附内置二进制；其他平台需从 codex-rs 构建或安装 `codex-app-server`，并通过 `codexAppServer` 指向它。
+- **审批委托给 app server** — `approvalPolicy` 被转发到 `thread/start`，harness 侧的审批呈现与权限预设不会被查询；默认的 `never` 会自动批准服务端发来的审批请求。
+- **内置二进制仅覆盖一个平台** — 只有 `darwin-arm64` 随附内置二进制；其他平台需从 codex-rs 构建或安装 `codex-app-server` 与 `codex-code-mode-host`，并通过 `codexAppServer` 指向服务端。
 - **实验状态** — 本包是评估中的能力，没有产品支持承诺；其协议与事件可能变更。
 - **不集成压缩或上下文服务** — harness 压缩与请求上下文插件不运行；上下文窗口与压缩由 app server 自行管理。
 
