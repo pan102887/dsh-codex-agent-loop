@@ -44,9 +44,11 @@ interface PendingRequest {
   timer: NodeJS.Timeout
 }
 
+/** Correlates JSON-RPC requests and dispatches notifications over the child process pipes. */
 export class CodexRpcClient extends EventEmitter {
   private nextId = 0
   private closed = false
+  private disconnected = false
   private buffer = ''
   private writeQueue: Promise<void> = Promise.resolve()
   private readonly decoder = new StringDecoder('utf8')
@@ -76,6 +78,7 @@ export class CodexRpcClient extends EventEmitter {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     this.stdout.on('data', this.onData)
     this.stdout.on('end', this.onEnd)
+    this.stdout.on('close', this.onEnd)
   }
 
   /**
@@ -90,7 +93,7 @@ export class CodexRpcClient extends EventEmitter {
    * @returns the server's result for this request.
    */
   request(method: string, params?: object): Promise<unknown> {
-    if (this.closed) return Promise.reject(new CodexRpcClosedError())
+    if (this.closed || this.disconnected) return Promise.reject(new CodexRpcClosedError())
     const id = ++this.nextId
     return new Promise<unknown>((resolve, reject) => {
       this.pending.set(id, {
@@ -170,6 +173,7 @@ export class CodexRpcClient extends EventEmitter {
     this.serverRequestHandlers.clear()
     this.stdout.off('data', this.onData)
     this.stdout.off('end', this.onEnd)
+    this.stdout.off('close', this.onEnd)
     this.stdin.destroy()
     this.stdout.destroy()
     await this.writeQueue
@@ -211,20 +215,21 @@ export class CodexRpcClient extends EventEmitter {
   }
 
   private readonly onEnd = (): void => {
+    if (this.disconnected) return
+    this.disconnected = true
     this.buffer += this.decoder.end()
     if (this.buffer.length > 0) {
       const trailing = this.buffer
       this.buffer = ''
       this.handleLine(trailing)
     }
-    if (this.pending.size > 0) {
-      const error = new Error(`codex rpc: stdout ended with ${this.pending.size} unanswered request(s)`)
-      for (const pending of this.pending.values()) {
-        clearTimeout(pending.timer)
-        pending.reject(error)
-      }
-      this.pending.clear()
+    const error = new CodexRpcClosedError('Codex App-Server connection closed. Reopen the session to continue.')
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
     }
+    this.pending.clear()
+    this.emit('disconnect', error)
   }
 
   /** Parse one complete line and route it by envelope discriminator; bad lines report on 'error' and are skipped. */
@@ -312,12 +317,15 @@ export class CodexRpcClient extends EventEmitter {
   private handleNotification(notification: CodexRpcNotification): void {
     const handlers = this.notificationHandlers.get(notification.method)
     if (handlers === undefined) return
+    const report = (error: unknown) => {
+      this.reportError(`notification handler for '${notification.method}' failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
     for (const handler of handlers) {
-      void Promise.resolve()
-        .then(() => handler(notification.params))
-        .catch((error: unknown) => {
-          this.reportError(`notification handler for '${notification.method}' failed: ${error instanceof Error ? error.message : String(error)}`)
-        })
+      try {
+        void Promise.resolve(handler(notification.params)).catch(report)
+      } catch (error: unknown) {
+        report(error)
+      }
     }
   }
 

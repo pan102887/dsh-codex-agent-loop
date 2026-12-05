@@ -138,10 +138,15 @@ export interface TurnStartParams {
   /** The thread this turn runs in. */
   threadId: string
   /** The turn's user input; text blocks carry the prompt. */
-  input: Array<{ type: 'text'; text: string; textElements?: unknown[] }>
+  input: readonly CodexInput[]
   /** Optional working-directory override for this turn. */
   cwd?: string
 }
+
+/** User content supported by the bridge. Images carry verified inline bytes. */
+export type CodexInput =
+  | { type: 'text'; text: string; text_elements: [] }
+  | { type: 'image'; url: string }
 
 /** Response payload of \`turn/start\`. */
 export interface TurnStartResponse {
@@ -176,7 +181,7 @@ export interface TurnSteerParams {
   /** The thread whose running turn is steered. */
   threadId: string
   /** Replacement user input for the steered turn. */
-  input: Array<{ type: 'text'; text: string }>
+  input: readonly CodexInput[]
   /** The turn id the server expected to be running; a mismatch rejects the steer. */
   expectedTurnId: string
 }
@@ -192,15 +197,9 @@ export interface TurnInterruptParams {
 /** Lifecycle status values the server reports for a turn. */
 export type TurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress'
 
-/** Folded state of the codex thread projection: the durable thread id, if one was logged. */
-export interface CodexThreadProjectionState {
-  /** Id of the codex thread backing this session, or null before the first thread starts. */
-  threadId: string | null
-}
-
-/** Session log event appended after a codex thread becomes active. */
-declare module '@deepseek-ai/dsh-session' {
-  interface SessionEventMap {
-    'codex-harness/thread/started': { threadId: string; thread: ThreadInfo }
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    /** The Codex thread this session reopens on resume. */
+    'plugin:codex-harness/thread/started': { threadId: string; resumable?: true; turnId?: string }
   }
 }

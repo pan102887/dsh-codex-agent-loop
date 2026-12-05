@@ -1,0 +1,30 @@
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-inline-size: 0;
+  font-size: 13px;
+}
+
+.field select {
+  min-block-size: 32px;
+  max-inline-size: 100%;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  padding-inline: 8px;
+  font: inherit;
+}
+
+.hint {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+@media (pointer: coarse) {
+  .field select {
+    min-block-size: 44px;
+    font-size: 16px;
+  }
+}

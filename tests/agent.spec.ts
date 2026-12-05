@@ -3,13 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { CodexAgent, CodexFactory } from '../src/agent.ts'
-import { codexThreadProjectionDefinition } from '../src/projection.ts'
 
 const fixturePath = fileURLToPath(new URL('./fixtures/mock-codex-app-server.mjs', import.meta.url))
 
@@ -32,13 +31,13 @@ async function setup(options: { delayMs?: number } = {}): Promise<Env> {
   process.env.MOCK_LOG = logPath
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
-  const projectionHandle = await ctx.sessionProjections.register(codexThreadProjectionDefinition)
   const factory = new CodexFactory({
     codexAppServer: process.execPath,
     args: [fixturePath],
     cwd: process.cwd(),
     approvalPolicy: 'never',
-  }, ctx, session => projectionHandle.readerFor(session))
+    model: 'gpt-test',
+  }, ctx)
   ctx.agents.setFactory(factory)
   onTestFinished(() => {
     if (previousDelay === undefined) delete process.env.MOCK_TURN_DELAY_MS
@@ -122,8 +121,9 @@ describe('CodexAgent', () => {
     expect(turnEnd.turn).toBe(1)
     expect(turnEnd.reason.kind).toBe('completed')
 
-    const threadStarted = lastData(events, 'codex-harness/thread/started') as { threadId: string }
-    expect(threadStarted.threadId).toBe('test-thread-1')
+    expect(lastData(events, 'plugin:codex-harness/thread/started')).toBeUndefined()
+    expect(readFileSync(env.logPath, 'utf8')).toContain('id=test-thread-1 ephemeral=true')
+    expect(readFileSync(env.logPath, 'utf8')).toContain('release test-thread-1')
     await handle.dispose()
   })
 
@@ -145,7 +145,7 @@ describe('CodexAgent', () => {
     await handle.dispose()
   })
 
-  it('resumes a session through thread/resume', { timeout: 10_000 }, async () => {
+  it('resumes the Session through history projection', { timeout: 10_000 }, async () => {
     const env = await setup()
     const first = await env.factory.createAgent(env.ctx, { sessionId: SessionId('agent-d'), agentOptions: {} })
     first.agent.followup(userMessage('first'))
@@ -154,12 +154,32 @@ describe('CodexAgent', () => {
     await first.dispose()
 
     const second = await env.factory.resume(env.ctx, { resumeSessionId: SessionId('agent-d'), seed })
-    expect(readFileSync(env.logPath, 'utf8')).toContain('thread/resume threadId=test-thread-1')
-    const events = eventsOf(second.agent)
-    expect(events.filter(event => event.type === 'codex-harness/thread/started').length).toBe(2)
-    const started = lastData(events, 'codex-harness/thread/started') as { threadId: string }
-    expect(started.threadId).toBe('test-thread-1')
+    second.agent.followup(userMessage('second'))
+    await second.agent.whenIdle()
+    const log = readFileSync(env.logPath, 'utf8')
+    expect(log).not.toContain('thread/resume')
+    expect(log).toContain('import [{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}')
     await second.dispose()
+  })
+
+  it('opens a fresh thread when an older record only started an empty thread', async () => {
+    const env = await setup()
+    const sessionId = SessionId('empty-thread')
+    const first = await env.factory.createAgent(env.ctx, { sessionId })
+    appendPluginRecord(first.agent.session, 'plugin:codex-harness/thread/started', { threadId: 'unused-thread' })
+    const seed = eventsOf(first.agent)
+    await first.dispose()
+
+    const reopened = await env.factory.resume(env.ctx, { resumeSessionId: sessionId, seed })
+    try {
+      reopened.agent.followup(userMessage('send without old rollout'))
+      await reopened.agent.whenIdle()
+      const log = readFileSync(env.logPath, 'utf8')
+      expect(log).not.toContain('unused-thread')
+      expect(log).toContain('ephemeral=true')
+    } finally {
+      await reopened.dispose()
+    }
   })
 
   it('dispose terminates the child process', { timeout: 10_000 }, async () => {

@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { gunzipSync } from 'node:zlib'
 import { CodexRpcClient } from './codec.ts'
-import type { InitializeParams, ThreadInfo, ThreadStartResponse, Turn, TurnStartResponse } from './types.ts'
+import type { CodexHistoryItem } from './projection.ts'
+import type { CodexInput, InitializeParams, ThreadInfo, ThreadStartResponse, Turn, TurnStartResponse } from './types.ts'
 
 /** Fired when the codex app server cannot be spawned or initialized. */
 export class CodexHarnessStartError extends Error {
@@ -120,6 +121,16 @@ export interface CodexHarnessRuntimeConfig {
   approvalPolicy: 'never' | 'on-request' | 'untrusted'
   /** Extra argv entries passed after the executable path. */
   args?: string[]
+  /** Whether this connection uses the dynamic-tools protocol. */
+  dynamicTools?: boolean
+}
+
+/** A Harness tool definition sent using the Codex dynamic-tools protocol. */
+export interface HarnessToolSpec {
+  namespace: 'harness'
+  name: string
+  description: string
+  inputSchema: Record<string, unknown>
 }
 
 /** Optional overrides for a new codex thread. */
@@ -128,6 +139,12 @@ export interface StartThreadOptions {
   cwd?: string
   /** Base instructions for the new thread. */
   baseInstructions?: string
+  /** Model for this thread. Defaults to the runtime model, then the server default. */
+  model?: string
+  /** Explicit Harness tools exposed to the model for this thread. */
+  dynamicTools?: readonly HarnessToolSpec[]
+  /** Keep this thread in memory for one turn. Defaults to a persisted thread. */
+  ephemeral?: boolean
 }
 
 /**
@@ -141,6 +158,7 @@ export class CodexHarnessRuntime {
   private _thread: ThreadInfo | undefined
   private started = false
   private closed = false
+  private closing: Promise<void> | undefined
 
   constructor(private readonly config: CodexHarnessRuntimeConfig) {}
 
@@ -163,14 +181,28 @@ export class CodexHarnessRuntime {
     return this._thread
   }
 
+  /** Whether the child is available for a new session. */
+  get running(): boolean {
+    const child = this._child
+    return !this.closed && child?.pid !== undefined && child.exitCode === null && child.signalCode === null && !child.stdout.readableEnded
+  }
+
+  /** Approval policy applied to this runtime's threads. */
+  get approvalPolicy(): CodexHarnessRuntimeConfig['approvalPolicy'] {
+    return this.config.approvalPolicy
+  }
+
   /**
    * Spawn the app server, run the initialize handshake, and install the
    * server-request fallback.
    * @returns A promise that resolves once the handshake completed.
    */
   async start(): Promise<void> {
-    if (this.started) return
     if (this.closed) throw new CodexHarnessClosedError()
+    if (this.started) {
+      if (!this.running) throw new CodexHarnessStartError('codex app server has exited')
+      return
+    }
     this.started = true
     const child = spawn(this.config.codexAppServer, this.config.args ?? [], {
       stdio: ['pipe', 'pipe', 'inherit'],
@@ -199,14 +231,12 @@ export class CodexHarnessRuntime {
     try {
       const initialize: InitializeParams = {
         clientInfo: { name: 'dsh-codex-harness', version: '0.2.2-rc.1' },
-        capabilities: { experimentalApi: false },
+        capabilities: { experimentalApi: this.config.dynamicTools ?? false },
       }
       await Promise.race([client.request('initialize', initialize), spawnFailure])
       client.notify('initialized')
-      this.installServerRequestFallback(client)
     } catch (error: unknown) {
-      this.closed = true
-      await client.close().catch(() => {})
+      await this.close()
       if (error instanceof CodexHarnessStartError) throw error
       throw new CodexHarnessStartError(
         `codex app server initialize failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -225,12 +255,14 @@ export class CodexHarnessRuntime {
    */
   async startThread(options: StartThreadOptions = {}): Promise<ThreadInfo> {
     this.assertOpen()
+    const model = options.model ?? this.config.model
     const params: Record<string, unknown> = {
       ...(options.cwd !== undefined ? { cwd: options.cwd } : { cwd: this.config.cwd }),
-      ...(this.config.model ? { model: this.config.model } : {}),
-      ephemeral: false,
+      ...(model ? { model } : {}),
+      ephemeral: options.ephemeral ?? false,
       approvalPolicy: this.config.approvalPolicy,
       ...(options.baseInstructions !== undefined ? { baseInstructions: options.baseInstructions } : {}),
+      ...(options.dynamicTools?.length ? { dynamicTools: options.dynamicTools } : {}),
     }
     const response = (await this.client.request('thread/start', params)) as ThreadStartResponse
     this._thread = response.thread
@@ -244,24 +276,65 @@ export class CodexHarnessRuntime {
    */
   async resumeThread(threadId: string): Promise<ThreadInfo> {
     this.assertOpen()
-    const response = (await this.client.request('thread/resume', { threadId })) as ThreadStartResponse
+    const response = (await this.client.request('thread/resume', {
+      threadId, cwd: this.config.cwd, approvalPolicy: this.config.approvalPolicy, excludeTurns: true,
+    })) as ThreadStartResponse
     this._thread = response.thread
     return response.thread
+  }
+
+  /** Create an independent thread at an exact completed turn.
+   * @param threadId - the parent Codex thread.
+   * @param lastTurnId - the inclusive boundary in the parent.
+   * @returns the persisted child thread.
+   */
+  async forkThread(threadId: string, lastTurnId: string): Promise<ThreadInfo> {
+    this.assertOpen()
+    const response = (await this.client.request('thread/fork', {
+      threadId, lastTurnId, cwd: this.config.cwd, approvalPolicy: this.config.approvalPolicy, excludeTurns: true,
+    })) as ThreadStartResponse
+    if (response.thread.id === threadId) throw new CodexHarnessStartError('Codex did not return an independent fork')
+    this._thread = response.thread
+    return response.thread
+  }
+
+  /** Append projected Session history before starting the turn.
+   * @param items - Responses API items derived from the Harness Session.
+   */
+  async importDialogue(items: readonly CodexHistoryItem[]): Promise<void> {
+    await this.client.request('thread/inject_items', { threadId: this.requireThread().id, items })
+  }
+
+  /** Unsubscribe from the temporary thread. App-Server unloads it after its grace period. */
+  async releaseThread(): Promise<void> {
+    const thread = this._thread
+    this._thread = undefined
+    if (thread !== undefined && this.running) await this.client.request('thread/unsubscribe', { threadId: thread.id })
   }
 
   /**
    * Start a turn on the active thread.
    * @param input Plain text to send as one user input block.
+   * @param selection Optional model and effort overrides for this and subsequent turns.
    * @returns The turn record reported by the server.
    */
-  async startTurn(input: string): Promise<Turn> {
+  async startTurn(input: readonly CodexInput[], selection?: { readonly model: string; readonly effort?: string }): Promise<Turn> {
     this.assertOpen()
     const thread = this.requireThread()
     const response = (await this.client.request('turn/start', {
       threadId: thread.id,
-      input: [{ type: 'text', text: input }],
+      input,
+      ...selection,
     })) as TurnStartResponse
     return response.turn
+  }
+
+  /** Append input to the given running turn. The server rejects a stale turn ID.
+   * @param expectedTurnId - the turn that should receive the input.
+   * @param input - additional user content in order.
+   */
+  async steerTurn(expectedTurnId: string, input: readonly CodexInput[]): Promise<void> {
+    await this.client.request('turn/steer', { threadId: this.requireThread().id, expectedTurnId, input })
   }
 
   /**
@@ -280,13 +353,15 @@ export class CodexHarnessRuntime {
    * after a 3 s grace period, then await the exit event.
    * @returns A promise that resolves once the child is reaped.
    */
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
     this.closed = true
-    if (this._client !== undefined) {
-      await this._client.close().catch(() => {})
-    }
-    await this.terminateChild()
+    return this.closing ??= (async () => {
+      try {
+        await this._client?.close()
+      } finally {
+        await this.terminateChild()
+      }
+    })()
   }
 
   private assertOpen(): void {
@@ -302,23 +377,9 @@ export class CodexHarnessRuntime {
     return thread
   }
 
-  private installServerRequestFallback(client: CodexRpcClient): void {
-    client.onServerRequest((method: string) => {
-      // A 'never' policy means the human opted out of approvals; anything
-      // that still arrives is approved. Approval-requesting policies fail
-      // closed: v1 has no presentation wiring to ask the human.
-      if (method.includes('approval')) {
-        return { decision: this.config.approvalPolicy === 'never' ? 'approve' : 'deny' }
-      }
-      // No handler can produce a meaningful result for other server
-      // requests; deny-shape is the safest honest fallback.
-      return { decision: 'deny' }
-    })
-  }
-
   private terminateChild(): Promise<void> {
     const child = this._child
-    if (child === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
+    if (child?.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve()
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         child.kill('SIGKILL')

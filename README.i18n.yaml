@@ -9,8 +9,8 @@
   en: ae623e5f049afecf
   zh: 378f705519b88f12
 /deepseek-ai-dsh-codex-harness/summary:
-  en: 291ccc946f392b01
-  zh: 01cab5c4448e365a
+  en: e8ca69bf762d6568
+  zh: 416cf931d0cd4f0f
 /deepseek-ai-dsh-codex-harness/table-of-contents:
   en: b563e4ec4727d0de
   zh: 44ebe7ceeda3dff6
@@ -27,20 +27,20 @@
   en: 0b2037d6ddd6020b
   zh: b19f1b10202f39aa
 /deepseek-ai-dsh-codex-harness/use-this-package/mounting-in-cordis-yml:
-  en: d715ec0acac17c12
-  zh: 8f012ddcc48002eb
+  en: 5e8a833a09b88cba
+  zh: 6de8b69bea05cfc0
 /deepseek-ai-dsh-codex-harness/use-this-package/config:
-  en: 53a59a14f93ce9ac
-  zh: 6bba7ffcc9f7d1fc
+  en: 2d611b3db71a23e2
+  zh: 181560d538c39a48
 /deepseek-ai-dsh-codex-harness/understand-the-implementation:
-  en: 6a5b92b3f2274dd8
-  zh: a0a44381eaaecb03
+  en: 2848dbda2bc6c591
+  zh: b7cc7501e7985546
 /deepseek-ai-dsh-codex-harness/understand-the-implementation/source-map:
-  en: c40c2680d2a1c3ae
-  zh: 3e167afaec48dc02
+  en: 859e6357288c3e15
+  zh: bb8e98c2532afaee
 /deepseek-ai-dsh-codex-harness/further-exploration:
-  en: b25318fe8126f025
-  zh: b7b6585a3739e93d
+  en: 7c21b53e9b4f7ba9
+  zh: 3147cabe607f9537
 /deepseek-ai-dsh-codex-harness/model-experience:
   en: 215e7ba838619b7b
   zh: a311da3843709f90
@@ -48,17 +48,17 @@
   en: f1f74ad14b09bf52
   zh: 67899fecb5c5098a
 /deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/what-the-model-sees:
-  en: b0fe7d98a66670d0
-  zh: 4c6ce2900c77e63e
+  en: a506f4db86773e80
+  zh: b703f41e58a69b08
 /deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/token-effect:
-  en: 8597c359593c14d1
-  zh: bb9856de03261aa0
+  en: 000c9cb6cd54d5bd
+  zh: a44489d0232da03d
 /deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/kv-cache-effect:
-  en: a84844bb6576d18b
-  zh: ba600248798f1171
+  en: 3017b3bd10482eab
+  zh: 40f8b505eaacab26
 /deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work:
-  en: 459d3e096fde53d3
-  zh: dd7d6f8f52596c95
+  en: a65af96c1ff99a7f
+  zh: d4b602fbe18a57d9
 /deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work/dev-note:
   en: da835f56a6801076
   zh: b290f2c14756c31e

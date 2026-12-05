@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-`codex-harness` replaces the default agent loop with the OpenAI codex-app-server binary: every harness Agent runs through a spawned `codex-app-server` child that owns the model context, tools, and approvals, while the harness streams the exchange into durable Session events. Choose it when you want Codex semantics end to end, including Codex-side tool execution and approval policy; skip it when you need harness tool routing, harness approval presentation, or harness context compaction, which this bridge does not provide.
+Use the Codex agent loop in Harness Desktop with session resume, tool results and supported attachments. Codex assembles prompts and manages context. Harness displays tool activity, handles supported approvals and executes explicitly exposed Harness tools.
 
 ## Table of Contents
 
@@ -40,27 +40,37 @@ The package ships `bin/codex-app-server-<platform>-<arch>.gz` and `bin/codex-cod
 
 ### Mounting in cordis.yml
 
-A profile that drops `dsh-agent-loop` and mounts the bridge:
+Add these entries to the profile's `cordis.patch.yml` to give this plugin ownership of the Agent loop:
 
 ```yaml
 - id: agent-loop
   disabled: true
 
-- name: '@deepseek-ai/dsh-codex-harness'
-  config:
-    approvalPolicy: never
+- insert:
+    - id: codex-harness
+      name: '@deepseek-ai/dsh-codex-harness'
+      config:
+        approvalPolicy: never
 ```
+
+In Desktop, open **Plugins → Agent loop**, choose **Official DSH agent loop** or **Codex app-server**, and save. Quit and reopen Desktop to apply the choice. Keep a native model in `agent-default-model` and set the preferred Codex model under this plugin's `model` field. When the official loop opens a session whose previous Codex model has no registered provider, it selects the native default.
+
+In Codex mode, the model picker lists the signed-in app-server's public models and supported reasoning efforts under **Codex app-server**. The selected model and effort apply to the next turn and survive session recovery.
 
 ### Config
 
 | Field | Default | Meaning |
 |---|---|---|
+| `backend` | `codex` | Agent loop used at the next launch. Use `official` for DSH's built-in loop. |
 | `codexAppServer` | `''` | Executable path or command name to spawn; empty prefers the bundled binary, then the `codex-app-server` command on `PATH`. |
 | `codexHome` | `''` | The codex home directory for the child; empty defers to the app server's own resolution. |
-| `cwd` | `''` | Working directory for spawned threads; empty means the harness process directory. |
-| `model` | `''` | Model passed to each thread; empty defers to the app server's configured model. |
+| `cwd` | `''` | Working directory override. Empty uses the session workspace, then the Host directory. |
+| `model` | `''` | Default Codex model. An explicit session model for the Codex provider takes priority. |
+| `officialDefaultModel` | — | Native provider, model, and optional reasoning effort to use when switching back after a Codex selection became the profile default. |
 | `approvalPolicy` | `'never'` | Approval policy applied to threads: `never`, `on-request`, or `untrusted` (wire values of the app-server enum). |
+| `harnessTools` | `[]` | Harness tool names exposed in new Codex threads. |
 | `args` | `[]` | Extra argv entries appended to the spawn command. |
+| `startOnBoot` | `false` | Start the first app-server and await its handshake when the plugin loads. The first session with the same working directory claims it. An unclaimed process closes when the plugin unloads. |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-codex-harness) is the exhaustive source for every accepted field.
 
@@ -69,7 +79,7 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 <a id="understand-the-implementation"></a>
 ## Understand the implementation
 
-The plugin replaces the agent loop: `apply` registers a `CodexFactory` with `ctx.agents` that spawns one `codex-app-server` child per Agent and speaks newline-delimited JSON-RPC over stdio. The app server owns the model context, tools, and approvals; the harness forwards each followup to the child and projects the app server's notifications into durable Session events, with the thread identity folded by the `codexThread` projection so sessions recover their Codex thread across restarts.
+The plugin starts one App-Server per Agent and exchanges JSON-RPC over stdio. Each turn derives its history from the current Harness Session and injects it into a temporary Codex thread. Resume and fork use the restored Session or its selected event prefix.
 
 <details>
 <summary>Implementation internals — click to expand</summary>
@@ -82,7 +92,7 @@ The plugin replaces the agent loop: `apply` registers a `CodexFactory` with `ctx
 | [`src/agent.ts`](src/agent.ts) | `CodexFactory` and `CodexAgent`: per-agent child spawn, followups, and teardown. |
 | [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`: JSON-RPC thread start/resume, turns, delta streaming, and bundled-binary resolution. |
 | [`src/codec.ts`](src/codec.ts) | Newline-delimited JSON-RPC framing for the stdio link. |
-| [`src/projection.ts`](src/projection.ts) | The `codexThread` session projection over `codex-harness/thread/started`. |
+| [`src/projection.ts`](src/projection.ts) | Projection from the current Session conversation to Responses history items. |
 
 </details>
 
@@ -92,7 +102,7 @@ The plugin replaces the agent loop: `apply` registers a `CodexFactory` with `ctx
 ## Further Exploration
 
 - [Core subsystem](../../../docs/subsystems/core.md) — how packages/core controls the agent loop: the AgentRegistry service, agent creation and ownership (AgentHandle), and the delivery/cancellation/interception contracts this bridge replaces.
-- [Session projection subsystem](../../../docs/subsystems/session-projection.md) — the projection seam the `codexThread` definition plugs into.
+- [Session projection subsystem](../../../docs/subsystems/session-projection.md) — the Session projection and recovery APIs.
 - [Experimental group map](../README.md) — the sibling experimental packages and their promotion rules.
 - [Generated configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-codex-harness) — every accepted config field and its source declaration.
 
@@ -105,25 +115,25 @@ The plugin replaces the agent loop: `apply` registers a `CodexFactory` with `ctx
 
 #### What the model sees
 
-The harness writes no prompt text of its own: each followup is forwarded to the app server verbatim and logged as a `user/message` Session event, and the app server's assistant deltas stream back as an `assistant/message` event. The app server's model choice is stamped in `model/selection` and its thread identity in `codex-harness/thread/started`.
+Before each request the bridge projects `session.deriveMessages()` into Codex history, including logged instructions, dialogue, supported attachments and paired tool calls and results. It submits new input once and writes the outcome to the same Session log.
 
 #### Token effect
 
-Zero-direct. The harness assembles no request and charges no tokens; the app server owns prompt assembly and its own token accounting, which the harness neither meters nor logs.
+The App-Server meters the projected history and new turn. Every turn sends the current history again.
 
 #### KV Cache effect
 
-Independent. The harness makes no dsh-llm request, so it creates no KV-cache entries and invalidates none; the app server's own context caching is outside the harness.
+Independent. Cross-turn Codex thread state is discarded. Upstream prompt caching depends on the provider and the projected input.
 
 ## Known Limitations and Deferred Work
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **No harness tool routing** — the app server runs its own tools; harness tool plugins mounted beside this bridge do not execute and their tool schemas never reach the app server.
-- **Approvals delegated to the app server** — `approvalPolicy` is forwarded to `thread/start`, and harness-side approval presentation and permission presets are not consulted; the default `never` auto-approves server-side approval requests.
+- **Tool routing** — expose Harness tools explicitly with `harnessTools`. New Codex threads receive the configured schemas, and invocations use the Harness executor and its guards. The bridge returns text results and records Codex command, file-change and MCP items.
+- **Approval scope** — `on-request` and `untrusted` route command and file-change requests through Harness approval. `never` declines received requests. Sandbox permission increases and network approval requests are declined.
 - **Bundled binaries cover one platform** — only `darwin-arm64` ships bundled; other platforms must build or install `codex-app-server` and `codex-code-mode-host` from codex-rs and point `codexAppServer` at the server.
 - **Experimental status** — the package is an evaluated capability without a product-support commitment; its protocol and events may change.
-- **No compaction or context-service integration** — harness compaction and request-context plugins do not run; the app server owns its own context window and compaction.
+- **Context ownership** — Codex assembles its execution prompt and may compact within a turn. Subsequent turns use the logged Harness history. Server-private reasoning state and background thread activity are scoped to the temporary turn.
 
 ### Dev Note
 

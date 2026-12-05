@@ -1,9 +1,16 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionPreparation } from '@deepseek-ai/dsh-session'
+import { interruptedTurnClosers, SessionId, SessionLogOffset, SessionPreparation, ToolCallRecovery } from '@deepseek-ai/dsh-session'
+import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
+import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
+import { createToolResultMessage, LlmError, MessageId, ToolCallId, type LlmResolvedModelInfo, type ReasoningEffortId, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-tools'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import type {
   AssistantMessage,
   Session,
   SessionEvent,
+  SessionSeq,
   TurnEndCancelCause,
   TurnEndReason,
   UserMessage,
@@ -25,8 +32,11 @@ import type {
   ModelSelection,
   ResumeAgentOptions,
 } from '@deepseek-ai/dsh-agent'
-import { CodexHarnessRuntime } from './harness.ts'
-import type { CodexThreadProjectionState, ThreadInfo, Turn, TurnStatus } from './types.ts'
+import { CodexHarnessRuntime, CodexHarnessStartError, type HarnessToolSpec } from './harness.ts'
+import { readCodexModels } from './catalog.ts'
+import { approvalRequest, harnessToolRequest, toolNotification } from './items.ts'
+import { projectCodexContext } from './projection.ts'
+import type { CodexInput, ThreadInfo, Turn, TurnStatus } from './types.ts'
 
 /** Factory configuration shared by every agent it creates. */
 export interface CodexFactoryConfig {
@@ -42,23 +52,37 @@ export interface CodexFactoryConfig {
   approvalPolicy: 'never' | 'on-request' | 'untrusted'
   /** Extra argv entries for the child. */
   args?: string[]
+  /** Allowlisted Harness tools. Empty leaves execution entirely with Codex. */
+  harnessTools?: string[]
 }
 
 /** Options accepted by {@link CodexFactory.resume} beyond the registry contract. */
 export type CodexResumeAgentOptions = ResumeAgentOptions & { seed?: readonly SessionEvent[] }
 
-/**
- * Factory that owns codex-backed agents. One app server child process is
- * spawned per agent; sessions recover their codex thread id from the durable
- * 'codex-harness/thread/started' event.
- */
+/** Session-owned reads and cached model metadata supplied by the plugin. */
+interface CodexModelRouting {
+  readSelection(session: Session): () => Readonly<ModelSelection> | undefined
+  defaultEffort(model: string): ReasoningEffortId | undefined
+  supportsImages(model: string, signal: AbortSignal): Promise<boolean>
+}
+
 /** Mutable lifecycle slots one open agent shares with its teardown closure. */
 interface CodexLifecycleState {
   agent: CodexAgent | undefined
   detachAgent: (() => void) | undefined
   detachSession: (() => void) | undefined
   preparation: SessionPreparation
+  stored: SessionHandle | undefined
   ready: boolean
+}
+
+/** Store the constructor's seed markers before the backend routes live events to the writer. */
+async function appendPreparedEvents(
+  stored: SessionHandle, session: Session, offset: number, options?: { signal: AbortSignal },
+): Promise<void> {
+  if (session.seq === offset) return
+  // oxlint-disable-next-line typescript/no-deprecated -- Unpublished Session suffix has not reached the persistence reader.
+  await stored.append(session.snapshotEvents(SessionLogOffset(offset)), options)
 }
 
 /**
@@ -79,19 +103,90 @@ function createCodexTeardown(state: CodexLifecycleState): () => Promise<void> {
         await agent.close()
       }
     } finally {
-      state.detachAgent?.()
-      state.detachSession?.()
-      state.preparation[Symbol.dispose]()
+      try {
+        try {
+          await state.agent?.scope.dispose()
+        } finally {
+          await state.stored?.close()
+        }
+      } finally {
+        state.detachAgent?.()
+        state.detachSession?.()
+        state.preparation[Symbol.dispose]()
+      }
     }
   })())
 }
 
+/** Opens Codex-backed sessions and assigns one app-server process to each live agent. */
 export class CodexFactory implements AgentFactory {
+  private standby: CodexHarnessRuntime | undefined
+  private catalogProbe: CodexHarnessRuntime | undefined
+
   constructor(
     private readonly config: CodexFactoryConfig,
     private readonly ctx: Context,
-    private readonly readThreadState: (session: Session) => () => CodexThreadProjectionState,
+    private readonly routing?: CodexModelRouting,
   ) {}
+
+  /**
+   * Start the process reserved for the first session opened by this factory.
+   * @returns A promise that settles after the handshake or rejects after startup cleanup.
+   */
+  async startStandby(): Promise<void> {
+    const runtime = new CodexHarnessRuntime({
+      ...this.config, cwd: this.config.cwd ?? process.cwd(), dynamicTools: Boolean(this.config.harnessTools?.length),
+    })
+    this.standby = runtime
+    await runtime.start()
+  }
+
+  /**
+   * Close the standby if a session has yet to claim it.
+   * @returns A promise that settles after the standby process exits.
+   */
+  async closeStandby(): Promise<void> {
+    const runtime = this.standby
+    this.standby = undefined
+    await runtime?.close()
+  }
+
+  /** Read the catalog over a live agent connection, the standby, or a temporary connection.
+   * @returns all public models advertised by the current app-server.
+   */
+  async discoverModels(): Promise<readonly LlmResolvedModelInfo[]> {
+    if (this.standby?.running) return readCodexModels(this.standby.client)
+    const agent = this.ctx.agents.list().find(candidate => candidate instanceof CodexAgent && candidate.harness.running)
+    if (agent instanceof CodexAgent) return readCodexModels(agent.harness.client)
+    const probe = new CodexHarnessRuntime({ ...this.config, cwd: this.config.cwd ?? process.cwd() })
+    this.catalogProbe = probe
+    try {
+      await probe.start()
+      return await readCodexModels(probe.client)
+    } finally {
+      await probe.close()
+      this.catalogProbe = undefined
+    }
+  }
+
+  /** Close a temporary catalog connection when the plugin unloads.
+   * @returns a promise fulfilled after the subprocess exits.
+   */
+  async closeCatalogProbe(): Promise<void> { await this.catalogProbe?.close() }
+
+  private takeStandby(cwd: string): CodexHarnessRuntime | undefined {
+    if (cwd !== (this.config.cwd ?? process.cwd()) || !this.standby?.running) return undefined
+    const runtime = this.standby
+    this.standby = undefined
+    return runtime
+  }
+
+  private adoptScope(agent: CodexAgent, teardown: () => Promise<void>) {
+    return this.ctx.effect(function* () {
+      yield agent.scope.rawDispose
+      yield teardown
+    }, `codexHarness.scope(${agent.id})`)
+  }
 
   /**
    * Create a new agent with a fresh codex thread.
@@ -100,105 +195,124 @@ export class CodexFactory implements AgentFactory {
    * @returns The published handle; dispose terminates the child.
    */
   async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
-    const loopCtx = this.ctx
     const id = options.sessionId
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
+    using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, {
       ...(options.meta === undefined ? {} : { meta: options.meta }),
       ...(options.seed === undefined ? {} : { seed: options.seed }),
       ...(options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount }),
     }))
-    const session = preparation.session
     const cwd = this.config.cwd ?? options.meta?.cwd ?? process.cwd()
-    const factoryConfig = this.config
-    const readThreadState = this.readThreadState(session)
-    const state: CodexLifecycleState = {
-      agent: undefined,
-      detachAgent: undefined,
-      detachSession: undefined,
-      preparation,
-      ready: false,
-    }
-    const teardown = createCodexTeardown(state)
-    const dispose = async (): Promise<void> => {
-      await teardown()
-      await Promise.resolve(unfollowOwner())
-    }
-    // The generator body runs synchronously up to the first yield, so the
-    // agent exists before this effect returns.
-    const unfollowOwner = ownerCtx.effect(function* () {
-      state.agent = new CodexAgent(loopCtx, id, options.agentOptions ?? {}, session, factoryConfig, cwd, readThreadState)
-      yield async () => {
-        await teardown()
-      }
-    }, `codexHarness.lifecycle(${String(id)})`)
+    const session = preparation.session
+    const stored = await this.ctx.get('sessionPersistence')?.create(session.header, {
+      inheritedEventCount: session.inheritedEventCount,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
     try {
-      /* v8 ignore next -- a synchronous effect exhausts the generator before returning */
-      if (state.agent === undefined) throw new Error(`codex agent "${String(id)}" lifecycle did not construct its driver`)
-      const agent = state.agent
-      return await agent.runMaintenance(async () => {
-        state.detachSession = agent.ctx.sessions.enter(session)
-        agent.ctx.sessions.announce(session)
-        await agent.start()
-        const setupCommit = await options.setup?.(agent.ctx, agent)
-        setupCommit?.commit()
-        state.detachAgent = loopCtx.agents.enter(agent)
-        await loopCtx.agents.announce(agent, 'startup', options.signal)
-        state.ready = true
-        return { agent, dispose }
-      })
+      if (stored !== undefined) await appendPreparedEvents(stored, session, 0)
+      return await this.openAgent(ownerCtx, id, preparation, cwd, options, 'startup', stored)
     } catch (error: unknown) {
-      await dispose()
+      await stored?.close()
       throw error
     }
   }
 
   /**
-   * Resume an agent from a seeded session; the codex thread id is recovered
-   * from the last 'codex-harness/thread/started' event in the seed.
+   * Resume the stored session and its Codex thread. Without persistence, use the supplied seed.
    * @param ownerCtx The caller-bound context; its lifetime bounds the agent.
    * @param options The registry resume options plus an optional event seed.
    * @returns The published handle; dispose terminates the child.
    */
   async resume(ownerCtx: Context, options: CodexResumeAgentOptions): Promise<AgentHandle> {
-    const loopCtx = this.ctx
     const id = options.resumeSessionId
-    const preparation = SessionPreparation.create(loopCtx.sessions.prepare(id, {
-      ...(options.seed === undefined ? {} : { seed: options.seed }),
-    }))
+    const io = options.signal === undefined ? undefined : { signal: options.signal }
+    const stored = await this.ctx.get('sessionPersistence')?.open(id, 'write', io)
+    if (stored === undefined) {
+      using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, {
+        ...(options.seed === undefined ? {} : { seed: options.seed }),
+      }))
+      return await this.openAgent(ownerCtx, id, preparation, this.config.cwd ?? process.cwd(), options, 'resume', undefined)
+    }
+    try {
+      const restored = await stored.read(0, undefined, io)
+      const closers = interruptedTurnClosers(restored.events)
+      using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, {
+        seed: [...restored.events, ...closers],
+        meta: structuredClone(stored.header),
+        inheritedEventCount: stored.inheritedEventCount,
+        eventState: restored.eventState,
+      }))
+      const session = preparation.session
+      await appendPreparedEvents(stored, session, restored.events.length, io)
+      const cwd = this.config.cwd ?? session.header.cwd ?? process.cwd()
+      return await this.openAgent(ownerCtx, id, preparation, cwd, options, 'resume', stored)
+    } catch (error: unknown) {
+      await stored.close()
+      throw error
+    }
+  }
+
+  private async openAgent(
+    ownerCtx: Context,
+    id: SessionId,
+    preparation: SessionPreparation,
+    cwd: string,
+    options: CreateAgentOptions | CodexResumeAgentOptions,
+    source: 'startup' | 'resume',
+    stored: SessionHandle | undefined,
+  ): Promise<AgentHandle> {
+    const loopCtx = this.ctx
     const session = preparation.session
-    const cwd = this.config.cwd ?? process.cwd()
     const factoryConfig = this.config
-    const readThreadState = this.readThreadState(session)
+    const modelRouting = this.routing
     const state: CodexLifecycleState = {
       agent: undefined,
       detachAgent: undefined,
       detachSession: undefined,
       preparation,
+      stored,
       ready: false,
     }
     const teardown = createCodexTeardown(state)
+    let releaseScope: (() => void | Promise<void>) | undefined
     const dispose = async (): Promise<void> => {
-      await teardown()
-      await Promise.resolve(unfollowOwner())
-    }
-    const unfollowOwner = ownerCtx.effect(function* () {
-      state.agent = new CodexAgent(loopCtx, id, options.agentOptions ?? {}, session, factoryConfig, cwd, readThreadState)
-      yield async () => {
+      try {
         await teardown()
+      } finally {
+        await Promise.all([unfollowOwner(), releaseScope?.()])
+      }
+    }
+    // The generator body runs synchronously up to the first yield, so the
+    // agent exists before this effect returns.
+    const takeStandby = () => this.takeStandby(cwd)
+    const adoptScope = (agent: CodexAgent) => this.adoptScope(agent, teardown)
+    const unfollowOwner = ownerCtx.effect(function* () {
+      const agent = new CodexAgent(
+        loopCtx, id, options.agentOptions ?? {}, session, factoryConfig, cwd, takeStandby(), modelRouting,
+      )
+      state.agent = agent
+      releaseScope = adoptScope(agent)
+      yield async () => {
+        try {
+          await teardown()
+        } finally {
+          await releaseScope?.()
+        }
       }
     }, `codexHarness.lifecycle(${String(id)})`)
     try {
       /* v8 ignore next -- a synchronous effect exhausts the generator before returning */
       if (state.agent === undefined) throw new Error(`codex agent "${String(id)}" lifecycle did not construct its driver`)
       const agent = state.agent
-      return await agent.runMaintenance(async () => {
-        state.detachSession = agent.ctx.sessions.enter(session)
-        agent.ctx.sessions.announce(session)
-        await agent.start()
+      return await agent.runMaintenance(async (signal) => {
+        options.signal?.throwIfAborted()
+        state.detachSession = loopCtx.sessions.enter(session)
+        loopCtx.sessions.announce(session)
         const setupCommit = await options.setup?.(agent.ctx, agent)
+        options.signal?.throwIfAborted()
+        await agent.start(options.signal === undefined ? signal : AbortSignal.any([signal, options.signal]))
         setupCommit?.commit()
         state.detachAgent = loopCtx.agents.enter(agent)
-        await loopCtx.agents.announce(agent, 'resume', options.signal)
+        await loopCtx.agents.announce(agent, source, options.signal)
         state.ready = true
         return { agent, dispose }
       })
@@ -219,6 +333,13 @@ type CodexTurnOutcome =
   | { kind: 'aborted'; reason: TurnEndCancelCause }
   | { kind: 'error'; error: unknown }
 
+interface CodexCompletion {
+  turnId?: string
+  early: Map<string, Turn>
+  failure?: string
+  resolve: (turn: Turn) => void
+}
+
 /**
  * A codex app server backed agent: one child process, one thread, turns
  * driven by the inbox. Session events mirror the agent-loop shape.
@@ -230,7 +351,10 @@ export class CodexAgent implements Agent {
   readonly ctx: Context
   readonly model: Model
   readonly inbox: CodexInbox
+  /** The subprocess and transport assigned to this agent. */
   readonly harness: CodexHarnessRuntime
+  /** Owns the preset and other registrations installed for this agent. */
+  readonly scope: Scope
   private readonly dispatch: AgentEventDispatch
   private phase: CodexPhase = { kind: 'idle' }
   private lastTurn = 0
@@ -241,43 +365,46 @@ export class CodexAgent implements Agent {
   private activeTurnId: string | undefined
   private activeTurnText = ''
   private turnPending = false
-  private completionWaiter: { turn: Turn | undefined; resolve: (turn: Turn) => void } | undefined
-  private activeCompletion: { turnId: string; resolve: (turn: Turn) => void } | undefined
+  private completionWaiter: CodexCompletion | undefined
   private interruptedByUs = false
+  private steerPending: Promise<void> | undefined
+  private readonly harnessTools: ReadonlySet<string>
+  private turnWork: { abort: AbortController; pending: Set<Promise<unknown>> } | undefined
+  private readonly openToolItems = new Map<ToolCallId, SessionSeq>()
   private readonly configuredModel: string | undefined
-  private readonly readThreadState: () => CodexThreadProjectionState
 
   constructor(
-    loopCtx: Context,
+    private readonly loopCtx: Context,
     id: SessionId,
     options: AgentOptions,
     session: Session,
     config: CodexFactoryConfig,
     cwd: string,
-    readThreadState: () => CodexThreadProjectionState,
+    standby?: CodexHarnessRuntime,
+    private readonly routing?: CodexModelRouting,
   ) {
     this.id = id
     this.options = options
     this.session = session
-    this.ctx = loopCtx
     this.lastTurn = loopCtx.agents.turnBoundaryOf(session).lastTurn
     this.dispatch = agentEvents(loopCtx, this)
-    this.readThreadState = readThreadState
-    this.configuredModel = options.model ?? config.model ?? undefined
-    this.harness = new CodexHarnessRuntime({
-      codexAppServer: config.codexAppServer,
-      ...(config.codexHome ? { codexHome: config.codexHome } : {}),
-      cwd,
-      ...(this.configuredModel === undefined ? {} : { model: this.configuredModel }),
-      approvalPolicy: config.approvalPolicy,
-      ...(config.args === undefined ? {} : { args: config.args }),
-    })
+    this.configuredModel = options.provider === 'codex' ? options.model ?? config.model : config.model ?? options.model
+    this.harnessTools = new Set(config.harnessTools)
+    this.harness = standby ?? new CodexHarnessRuntime({ ...config, cwd, dynamicTools: this.harnessTools.size > 0 })
+    const readModel = routing?.readSelection(session)
     this.model = new CodexModel(() => {
+      const recorded = readModel?.()
+      if (recorded?.provider === 'codex') return recorded
       const model = this.thread?.model ?? this.configuredModel ?? ''
       if (model === '') return undefined
-      return { provider: 'codex', model }
-    })
+      return {
+        provider: 'codex', model,
+        ...(options.provider === 'codex' && options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+      }
+    }, (selection) => { session.append('model/selection', selection) })
     this.inbox = new CodexInbox(session)
+    this.scope = createScope(loopCtx, this)
+    this.ctx = this.scope.ctx
   }
 
   get status(): AgentStatus {
@@ -293,14 +420,13 @@ export class CodexAgent implements Agent {
   }
 
   /**
-   * Steer the active turn. Steer input is delivered through the inbox as a
-   * next-step message; if no turn is active the message starts one. The codex
-   * turn/steer wire method is intentionally unused because the app server
-   * consumes steer input through turn/start.
+   * Steer the active Codex turn, or start a new turn from idle.
    * @param message The steer message to enqueue.
    */
   steer(message: UserMessage): void {
-    this.send(message, 'next-step', true)
+    const running = this.phase.kind === 'running'
+    this.send(message, running ? 'next-step' : 'next-turn', true)
+    if (running) this.flushSteering()
   }
 
   /**
@@ -328,12 +454,17 @@ export class CodexAgent implements Agent {
     }
     phase.abort.abort(cause)
     const turnId = this.activeTurnId
-    if (turnId !== undefined) {
-      this.interruptedByUs = true
-      void this.harness.interrupt(turnId).catch((error: unknown) => {
-        this.ctx.logger.warn(`codex interrupt for turn ${turnId} failed: ${String(error)}`)
-      })
-    }
+    if (turnId !== undefined) this.interruptActiveTurn(turnId)
+  }
+
+  private interruptActiveTurn(turnId: string): void {
+    if (this.interruptedByUs) return
+    this.interruptedByUs = true
+    void this.harness.interrupt(turnId).catch(async (error: unknown) => {
+      this.ctx.logger.warn(`Codex could not confirm interruption: ${failureMessage(error)}`)
+      await this.harness.close()
+      this.failActiveTurn('Codex stopped after an unsuccessful interrupt. Reopen the session to continue.')
+    })
   }
 
   /**
@@ -392,22 +523,30 @@ export class CodexAgent implements Agent {
   }
 
   /**
-   * Start the harness, recover or create the codex thread, and log the
-   * 'codex-harness/thread/started' session event. Resuming a session that
-   * logged a thread id reopens that thread on the server.
-   * @returns A promise that resolves once the thread is active.
+   * Initialize the subprocess. Each turn creates its own temporary thread from Session history.
+   * @param signal - cancellation for opening the agent.
+   * @returns completion of the App-Server handshake.
    */
-  async start(): Promise<void> {
+  async start(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
     await this.harness.start()
+    signal.throwIfAborted()
     this.registerNotifications()
-    // The thread projection recovers the durable thread id: a resumed session
-    // reopens its previous thread instead of starting a new one.
-    const threadId = this.readThreadState().threadId ?? undefined
-    const thread = threadId === undefined
-      ? await this.harness.startThread()
-      : await this.harness.resumeThread(threadId)
-    this.thread = thread
-    this.session.append('codex-harness/thread/started', { threadId: thread.id, thread })
+  }
+
+  private async resolveToolSpecs(signal: AbortSignal, modelSelection: Readonly<ModelSelection> | undefined): Promise<HarnessToolSpec[]> {
+    if (this.harnessTools.size === 0) return []
+    const tools = this.loopCtx.get('tools')
+    if (tools === undefined) throw new CodexHarnessStartError('Load the Harness tools service to expose configured Codex tools.')
+    if (modelSelection === undefined) throw new CodexHarnessStartError('Select a Codex model before exposing Harness tools.')
+    const toolSet = await tools.resolve({ agent: this, modelSelection, signal })
+    try {
+      return tools.schemas(this, toolSet).filter(tool => this.harnessTools.has(tool.name)).map(tool => ({
+        namespace: 'harness', name: tool.name, description: tool.description, inputSchema: tool.parameters,
+      }))
+    } finally {
+      toolSet.dispose()
+    }
   }
 
   /**
@@ -446,7 +585,7 @@ export class CodexAgent implements Agent {
     const done = Promise.withResolvers<void>()
     this.activityDone = done.promise
     this.setPhase({ kind: 'running', abort: new AbortController() })
-    this.ctx.agents.withInitiator(this, () => this.kick()).then(
+    this.loopCtx.agents.withInitiator(this, () => this.kick()).then(
       () => { done.resolve() },
       (error: unknown) => { done.reject(error) },
     )
@@ -463,15 +602,22 @@ export class CodexAgent implements Agent {
         return
       }
       this.lastTurn = turn
-      await this.runTurn(turn, messages)
+      await this.runTurn(turn, [...this.inbox.claim('next-step', turn), ...messages])
     }
   }
 
   private async runTurn(turn: number, messages: UserMessage[]): Promise<void> {
     const step = 1
+    const history = this.session.deriveMessages()
     let reason: TurnEndReason = { kind: 'error', error: { message: 'codex turn failed', code: 'UNKNOWN' } }
     let assistantText = ''
     let stepStarted = false
+    const work = { abort: new AbortController(), pending: new Set<Promise<unknown>>() }
+    this.turnWork = work
+    const recovery = new ToolCallRecovery()
+    const stopRecovery = this.ctx.on('session/event', (session, event) => {
+      if (session === this.session) recovery.observe(event)
+    })
     this.activeTurnId = undefined
     this.activeTurnText = ''
     this.turnPending = true
@@ -483,7 +629,9 @@ export class CodexAgent implements Agent {
       for (const message of messages) {
         this.session.append('user/message', message, { surfaceOp: 'append' })
       }
-      const selection = this.model.current()
+      const chosen = this.model.current()
+      const effort = chosen?.reasoningEffort ?? (chosen === undefined ? undefined : this.routing?.defaultEffort(chosen.model))
+      const selection = chosen === undefined || effort === undefined ? chosen : { ...chosen, reasoningEffort: effort }
       if (selection !== undefined) this.session.append('model/selection', selection)
       const phase = this.phase
       if (phase.kind === 'maintenance') {
@@ -491,7 +639,7 @@ export class CodexAgent implements Agent {
       } else if (phase.kind === 'idle') {
         reason = { kind: 'aborted', reason: { kind: 'disposed' } }
       } else {
-        const outcome = await this.driveCodexTurn(messages, phase.abort.signal)
+        const outcome = await this.driveCodexTurn(history, messages, phase.abort.signal, selection)
         if (outcome.kind === 'text') {
           assistantText = outcome.text
           reason = { kind: 'completed' }
@@ -518,88 +666,247 @@ export class CodexAgent implements Agent {
       reason = { kind: 'error', error: { message, code: 'UNKNOWN' } }
       this.dispatch.emit('agent/error', { turn, step, error: { message, code: 'UNKNOWN' } })
     } finally {
+      work.abort.abort()
+      this.turnWork = undefined
+      await Promise.allSettled([...work.pending, this.steerPending])
+      stopRecovery()
+      for (const event of recovery.results()) {
+        this.session.append('tool/result', event.data, {
+          surfaceOp: 'append',
+          ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
+        })
+      }
+      this.openToolItems.clear()
+      try {
+        await this.harness.releaseThread()
+      } catch (error: unknown) {
+        this.ctx.logger.warn(`Codex could not release its temporary thread: ${failureMessage(error)}`)
+        await this.harness.close()
+      } finally {
+        this.thread = undefined
+      }
       this.activeTurnId = undefined
       this.turnPending = false
       this.completionWaiter = undefined
-      this.activeCompletion = undefined
       if (stepStarted) this.session.append('step/end', { turn, step })
       this.session.append('turn/end', { turn, reason })
     }
   }
 
-  private async driveCodexTurn(messages: UserMessage[], signal: AbortSignal): Promise<CodexTurnOutcome> {
-    const text = messages.map(messageText).join('\n')
-    // Register before the request: the server may answer the turn/start
-    // response and the turn/completed notification in one stream chunk, and
-    // the notification handler must not run before this waiter exists.
-    const completionPromise = this.waitAnyCompletion()
+  private async driveCodexTurn(
+    history: ReturnType<Session['deriveMessages']>, messages: UserMessage[], signal: AbortSignal, selection: Readonly<ModelSelection> | undefined,
+  ): Promise<CodexTurnOutcome> {
+    if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
+    const model = selection?.model ?? this.configuredModel
+    const input = await this.encodeMessages(messages, signal, model)
+    const context = await projectCodexContext(history, {
+      fileText: ref => this.loopCtx.llm.fileRequestText(ref),
+      imageUrl: async (ref) => {
+        const attachments = this.loopCtx.get('attachments')
+        if (attachments === undefined || model === undefined || !await this.routing?.supportsImages(model, signal)) return undefined
+        const image = await attachments.readImage(ref, signal)
+        return `data:${image.ref.mediaType};base64,${Buffer.from(image.data).toString('base64')}`
+      },
+    })
+    const dynamicTools = await this.resolveToolSpecs(signal, selection)
+    if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
+    this.thread = await this.harness.startThread({ ...(model === undefined ? {} : { model }), dynamicTools, ephemeral: true })
+    if (context.length > 0 && !cancelled(signal)) await this.harness.importDialogue(context)
+    if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
+    const completion = Promise.withResolvers<Turn>()
+    const waiter: CodexCompletion = { early: new Map(), resolve: completion.resolve }
+    this.completionWaiter = waiter
     let started: Turn
     try {
-      started = await Promise.race([this.harness.startTurn(text), abortable(signal)])
+      started = await this.harness.startTurn(input, selection === undefined ? undefined : {
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { effort: selection.reasoningEffort }),
+      })
     } catch (error: unknown) {
-      this.completionWaiter = undefined
-      if (signal.aborted) return { kind: 'aborted', reason: cancelCauseOf(signal) }
+      if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
       return { kind: 'error', error }
     }
     this.activeTurnId = started.id
-    if (started.status !== 'inProgress') {
-      this.completionWaiter = undefined
-      return this.outcomeOf(started, signal)
-    }
-    let completed: Turn | undefined
-    try {
-      completed = await Promise.race([completionPromise, abortable(signal)])
-    } catch (error: unknown) {
-      this.completionWaiter = undefined
-      if (signal.aborted) return { kind: 'aborted', reason: cancelCauseOf(signal) }
-      return { kind: 'error', error }
-    }
-    this.completionWaiter = undefined
-    if (completed.id !== started.id) {
-      // A completion for a different turn arrived (defensive); keep waiting
-      // for the turn we started.
-      try {
-        completed = await Promise.race([this.waitCompletion(started.id), abortable(signal)])
-      } catch (error: unknown) {
-        this.activeCompletion = undefined
-        if (signal.aborted) return { kind: 'aborted', reason: cancelCauseOf(signal) }
-        return { kind: 'error', error }
-      }
-      this.activeCompletion = undefined
-    }
-    return this.outcomeOf(completed, signal)
+    if (started.status !== 'inProgress') return this.outcomeOf(started, signal)
+    const early = waiter.early.get(started.id)
+    if (early !== undefined) return this.outcomeOf(early, signal)
+    if (waiter.failure !== undefined) return { kind: 'error', error: new Error(waiter.failure) }
+    waiter.turnId = started.id
+    if (cancelled(signal)) this.interruptActiveTurn(started.id)
+    else this.flushSteering()
+    return this.outcomeOf(await completion.promise, signal)
   }
 
   private outcomeOf(turn: Turn, signal: AbortSignal): CodexTurnOutcome {
+    if (signal.aborted) return { kind: 'aborted', reason: cancelCauseOf(signal) }
     const status: TurnStatus = turn.status
     if (status === 'completed') return { kind: 'text', text: this.activeTurnText }
     if (status === 'failed') {
       return { kind: 'error', error: new Error(turn.error?.message ?? 'codex turn failed') }
     }
     if (status === 'interrupted') {
-      // We interrupted: the caller asked for this stop. Otherwise the server
-      // stopped the turn on its own; attribute it to the parent scope.
-      const reason: TurnEndCancelCause = this.interruptedByUs || signal.aborted
-        ? cancelCauseOf(signal)
-        : { kind: 'parent' }
-      return { kind: 'aborted', reason }
+      return { kind: 'aborted', reason: { kind: 'parent' } }
     }
     return { kind: 'error', error: new Error(`unexpected codex turn status: ${status}`) }
   }
 
-  private waitAnyCompletion(): Promise<Turn> {
-    return new Promise<Turn>((resolve) => {
-      this.completionWaiter = { turn: undefined, resolve }
+  private async encodeMessages(messages: readonly UserMessage[], signal: AbortSignal, model?: string): Promise<CodexInput[]> {
+    const input: CodexInput[] = []
+    const attachments = this.loopCtx.get('attachments')
+    for (const message of messages) {
+      for (const block of message.content) {
+        if (block.type === 'text') {
+          input.push({ type: 'text', text: block.text, text_elements: [] })
+        } else if (block.type === 'file') {
+          input.push({ type: 'text', text: this.loopCtx.llm.fileRequestText(block.attachment), text_elements: [] })
+        } else if (block.type === 'image' && block.offloaded !== true && attachments !== undefined
+          && model !== undefined && await this.routing?.supportsImages(model, signal)) {
+          const image = await attachments.readImage(block.attachment, signal)
+          input.push({ type: 'image', url: `data:${image.ref.mediaType};base64,${Buffer.from(image.data).toString('base64')}` })
+        } else {
+          throw new LlmError(`The selected Codex model cannot receive this content (${block.type}).`, 'UNSUPPORTED_CONTENT')
+        }
+      }
+    }
+    return input
+  }
+
+  private flushSteering(): void {
+    const turnId = this.activeTurnId
+    const work = this.turnWork
+    if (turnId === undefined || work === undefined || this.steerPending !== undefined || this.inbox.nextStep.length === 0) return
+    const turn = this.lastTurn
+    const messages = this.inbox.claim('next-step', turn)
+    this.steerPending = (async () => {
+      try {
+        const input = await this.encodeMessages(messages, work.abort.signal, this.model.current()?.model)
+        await this.harness.steerTurn(turnId, input)
+        for (const message of messages) this.session.append('user/message', message, { surfaceOp: 'append' })
+      } catch (cause: unknown) {
+        this.ctx.logger.warn(`Codex did not accept steering input: ${failureMessage(cause)}`)
+        if (!this.disposed && !(this.phase.kind === 'running' && this.phase.abort.signal.aborted)) {
+          this.inbox.splice('next-turn', 0, 0, messages)
+        }
+      }
+    })().finally(() => {
+      this.steerPending = undefined
+      this.flushSteering()
     })
   }
 
-  private waitCompletion(turnId: string): Promise<Turn> {
-    return new Promise<Turn>((resolve) => {
-      this.activeCompletion = { turnId, resolve }
+  private advertiseToolCall(call: ToolCallBlock): void {
+    const message: AssistantMessage = {
+      id: MessageId(`codex-${this.id}-tool-${this.lastTurn}-${call.id}`),
+      role: 'assistant',
+      source: { kind: 'model', provider: 'codex', model: this.model.current()?.model ?? this.configuredModel ?? '' },
+      content: [call],
+    }
+    this.session.append('assistant/message', { turn: this.lastTurn, step: 1, message, stream: [] }, { surfaceOp: 'append' })
+  }
+
+  private recordToolResult(callId: ToolCallId, callSeq: SessionSeq, text: string, isError: boolean): void {
+    const message = createToolResultMessage({ callId, content: [{ type: 'text', text }], isError })
+    this.session.append('tool/result', { turn: this.lastTurn, step: 1, message }, {
+      surfaceOp: 'append', sourceEventSeqs: [callSeq],
     })
+  }
+
+  private recordToolItem(params: unknown, completed: boolean): void {
+    const parsed = toolNotification.safeParse(params)
+    if (!parsed.success || this.turnWork === undefined || parsed.data.threadId !== this.thread?.id) return
+    if (this.activeTurnId !== undefined && parsed.data.turnId !== this.activeTurnId) return
+    const { item } = parsed.data
+    if (item.type === 'dynamicToolCall' && item.namespace === 'harness') return
+    const callId = ToolCallId(item.id)
+    const name = item.type === 'commandExecution' ? 'codex_command'
+      : item.type === 'fileChange' ? 'codex_file_change'
+        : item.server === undefined || item.server === null ? item.tool ?? 'codex_tool' : `${item.server}/${item.tool}`
+    let callSeq = this.openToolItems.get(callId)
+    if (callSeq === undefined) {
+      const args = item.type === 'commandExecution' ? { command: item.command, cwd: item.cwd }
+        : item.type === 'fileChange' ? { changes: item.changes } : item.arguments ?? {}
+      const raw = JSON.stringify(args)
+      this.advertiseToolCall({ type: 'tool-call', id: callId, name, arguments: raw })
+      callSeq = this.session.append('tool/call', { turn: this.lastTurn, step: 1, callId, name, arguments: raw }).seq
+      this.openToolItems.set(callId, callSeq)
+    }
+    if (!completed) return
+    const isError = item.status !== 'completed' || (item.exitCode != null && item.exitCode !== 0)
+    const text = item.aggregatedOutput ?? JSON.stringify(item.error ?? item.result ?? { status: item.status, exitCode: item.exitCode })
+    this.recordToolResult(callId, callSeq, text, isError)
+    this.openToolItems.delete(callId)
+  }
+
+  private async answerApproval(method: string, params: unknown, signal: AbortSignal) {
+    const parsed = approvalRequest.safeParse(params)
+    if (!parsed.success || parsed.data.threadId !== this.thread?.id
+      || (this.activeTurnId !== undefined && parsed.data.turnId !== this.activeTurnId)
+      || this.harness.approvalPolicy === 'never') return { decision: 'decline' }
+    const request = parsed.data
+    if (request.additionalPermissions != null || request.networkApprovalContext != null) return { decision: 'decline' }
+    const toolName = method === 'item/commandExecution/requestApproval' ? 'codex_command' : 'codex_file_change'
+    const reason = [request.reason, request.command, request.cwd].filter(value => value != null).join('\n')
+    const outcome = await this.loopCtx.get('approval')?.request({
+      agent: this, callId: ToolCallId(request.itemId), toolName, reason, signal,
+    })
+    if (outcome === 'cancelled') return { decision: 'cancel' }
+    if (outcome === 'allowed-once' && (request.availableDecisions == null || request.availableDecisions.includes('accept'))) {
+      return { decision: 'accept' }
+    }
+    return { decision: 'decline' }
+  }
+
+  private async executeHarnessTool(params: unknown, signal: AbortSignal) {
+    const request = harnessToolRequest.safeParse(params)
+    const tools = this.loopCtx.get('tools')
+    if (!request.success || tools === undefined || request.data.threadId !== this.thread?.id
+      || (this.activeTurnId !== undefined && request.data.turnId !== this.activeTurnId)
+      || !this.harnessTools.has(request.data.tool)) {
+      return { success: false, contentItems: [{ type: 'inputText', text: 'This Harness tool is unavailable in the current thread.' }] }
+    }
+    const { callId, tool, arguments: args } = request.data
+    const modelSelection = this.model.current()
+    if (modelSelection === undefined) throw new CodexHarnessStartError('Select a Codex model before calling Harness tools.')
+    const toolSet = await tools.resolve({ agent: this, modelSelection, signal })
+    try {
+      const call: ToolCallBlock = { type: 'tool-call', id: ToolCallId(callId), name: tool, arguments: JSON.stringify(args ?? {}) }
+      this.advertiseToolCall(call)
+      const batch = await tools.execute({
+        agent: this,
+        signal,
+        toolSet,
+        log: { turn: this.lastTurn, step: 1 },
+        calls: [call],
+      })
+      const result = batch.results[0]?.result
+      if (result === undefined || !result.content.every(block => block.type === 'text')) {
+        return { success: false, contentItems: [{ type: 'inputText', text: 'The Harness tool did not return a supported text result.' }] }
+      }
+      for (const context of batch.additionalContexts) this.inject(context)
+      return { success: !result.isError, contentItems: result.content.map(block => ({ type: 'inputText', text: block.text })) }
+    } finally {
+      toolSet.dispose()
+    }
+  }
+
+  private answerServerRequest(method: string, params: unknown): unknown {
+    if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' }
+    const isApproval = method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval'
+    if (!isApproval && method !== 'item/tool/call') throw new Error(`Unsupported Codex server request '${method}'`)
+    const work = this.turnWork
+    const phase = this.phase
+    if (work === undefined || phase.kind !== 'running') {
+      if (isApproval) return { decision: 'decline' }
+      return { success: false, contentItems: [{ type: 'inputText', text: 'The Codex turn is no longer active.' }] }
+    }
+    const signal = AbortSignal.any([work.abort.signal, phase.abort.signal])
+    const pending = isApproval ? this.answerApproval(method, params, signal) : this.executeHarnessTool(params, signal)
+    work.pending.add(pending)
+    return pending.finally(() => { work.pending.delete(pending) })
   }
 
   private registerNotifications(): void {
+    this.harness.client.onServerRequest((method, params) => this.answerServerRequest(method, params))
     // Accumulate assistant text deltas while a turn is pending. Deltas can
     // arrive before the turn/start response sets the turn id.
     this.harness.client.onNotification('item/agentMessage/delta', (params: unknown) => {
@@ -609,47 +916,36 @@ export class CodexAgent implements Agent {
     })
     // Settle the active turn with the server-reported final status. The
     // params accept either { threadId, turn } or a bare Turn record.
-    this.harness.client.onNotification('turn/completed', (params: unknown) => {
+    this.harness.client.onNotification('turn/completed', (params) => {
       const turn = readTurn(params)
-      if (turn === undefined) return
       const waiter = this.completionWaiter
-      if (waiter !== undefined && waiter.turn === undefined) {
-        waiter.turn = turn
-        waiter.resolve(turn)
-        return
-      }
-      const completion = this.activeCompletion
-      if (completion !== undefined && turn.id === completion.turnId) {
-        this.activeCompletion = undefined
-        completion.resolve(turn)
-      }
+      if (turn === undefined || waiter === undefined) return
+      if (typeof params === 'object' && params !== null && 'threadId' in params && params.threadId !== this.thread?.id) return
+      if (waiter.turnId === undefined) waiter.early.set(turn.id, turn)
+      else if (waiter.turnId === turn.id) waiter.resolve(turn)
     })
-    // No-op hooks kept as extension points; payloads are surfaced through
-    // the other notifications.
-    this.harness.client.onNotification('turn/started', () => {})
-    this.harness.client.onNotification('item/started', () => {})
-    this.harness.client.onNotification('item/completed', () => {})
+    this.harness.client.onNotification('item/started', (params) => { this.recordToolItem(params, false) })
+    this.harness.client.onNotification('item/completed', (params) => { this.recordToolItem(params, true) })
     // A server-reported error fails the active turn.
     this.harness.client.onNotification('error', (params: unknown) => {
-      console.error(`codex app server error notification: ${JSON.stringify(params)}`)
-      const message = `codex error notification: ${JSON.stringify(params)}`
-      const waiter = this.completionWaiter
-      if (waiter !== undefined && waiter.turn === undefined) {
-        waiter.turn = { id: this.activeTurnId ?? '', items: [], status: 'failed', error: { message } }
-        waiter.resolve(waiter.turn)
-        return
-      }
-      const completion = this.activeCompletion
-      if (completion === undefined) return
-      this.activeCompletion = undefined
-      const turn: Turn = {
-        id: completion.turnId,
-        items: [],
-        status: 'failed',
-        error: { message },
-      }
-      completion.resolve(turn)
+      if (typeof params !== 'object' || params === null || ('willRetry' in params && params.willRetry === true)) return
+      if ('threadId' in params && params.threadId !== this.thread?.id) return
+      if ('turnId' in params && this.activeTurnId !== undefined && params.turnId !== this.activeTurnId) return
+      const error = 'error' in params ? params.error : undefined
+      const message = typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
+        ? error.message : 'Codex App-Server reported a turn error.'
+      this.failActiveTurn(message)
     })
+    this.harness.client.on('disconnect', (error: Error) => {
+      this.failActiveTurn(error.message)
+    })
+  }
+
+  private failActiveTurn(message: string): void {
+    const waiter = this.completionWaiter
+    if (waiter === undefined) return
+    if (waiter.turnId === undefined) waiter.failure = message
+    else waiter.resolve({ id: waiter.turnId, items: [], status: 'failed', error: { message } })
   }
 }
 
@@ -657,7 +953,10 @@ export class CodexAgent implements Agent {
 export class CodexModel implements Model {
   private override: Readonly<ModelSelection> | undefined
 
-  constructor(private readonly resolve: () => Readonly<ModelSelection> | undefined) {}
+  constructor(
+    private readonly resolve: () => Readonly<ModelSelection> | undefined,
+    private readonly persist?: (selection: Readonly<ModelSelection>) => void,
+  ) {}
 
   /**
    * The locally selected model, falling back to the thread model.
@@ -668,10 +967,12 @@ export class CodexModel implements Model {
   }
 
   /**
-   * Store a local model override for the rest of this agent's life.
+   * Select a Codex model for subsequent turns and record the choice when the agent owns a session log.
    * @param selection The selection to prefer.
    */
   select(selection: Readonly<ModelSelection>): void {
+    if (selection.provider !== 'codex') throw new LlmError('Choose a Codex model for the Codex app-server Agent loop', 'MODEL_UNAVAILABLE')
+    this.persist?.(selection)
     this.override = { ...selection }
   }
 }
@@ -815,23 +1116,9 @@ export class CodexInbox implements Inbox {
   }
 }
 
-/** Extract the visible text of one user message. */
-function messageText(message: UserMessage): string {
-  let text = ''
-  for (const block of message.content) {
-    if (block.type === 'text') text += block.text
-  }
-  return text
-}
-
-/** Reject when the signal aborts, carrying the abort reason. */
-function abortable(signal: AbortSignal): Promise<never> {
-  return new Promise<never>((_, reject) => {
-    signal.addEventListener('abort', () => {
-      const reason: unknown = signal.reason
-      reject(reason instanceof Error ? reason : new Error('codex turn aborted', { cause: reason }))
-    }, { once: true })
-  })
+// AbortSignal.aborted can change during awaited work.
+function cancelled(signal: AbortSignal): boolean {
+  return signal.aborted
 }
 
 /** Map an abort reason to a typed cancel cause. */

@@ -49,12 +49,22 @@ const delay = () =>
   })
 
 let threadCwd = ''
+let turnNumber = 0
+let threadNumber = 0
+let activeTurn
+let completeTurn
+let continueRequest
 
 const handle = async (line) => {
   let message
   try {
     message = JSON.parse(line)
   } catch {
+    return
+  }
+  if (message.id === 'server-request') {
+    log('server response ' + JSON.stringify(message.result ?? message.error))
+    continueRequest?.()
     return
   }
   if (message.id === undefined) {
@@ -64,6 +74,7 @@ const handle = async (line) => {
   }
   const { id, method, params } = message
   if (method === 'initialize') {
+    log('request initialize')
     reply(id, {
       userAgent: USER_AGENT,
       codexHome: CODE_HOME,
@@ -74,8 +85,11 @@ const handle = async (line) => {
   }
   if (method === 'thread/start') {
     threadCwd = params?.cwd ?? ''
+    const threadId = 'test-thread-' + ++threadNumber
+    log('thread/start cwd=' + threadCwd + ' process.cwd=' + process.cwd() + ' id=' + threadId + ' ephemeral=' + params.ephemeral)
+    if (params.dynamicTools) log('dynamicTools ' + JSON.stringify(params.dynamicTools))
     reply(id, {
-      thread: thread('test-thread-1'),
+      thread: thread(threadId),
       model: MODEL,
       modelProvider: PROVIDER,
       cwd: threadCwd,
@@ -83,9 +97,19 @@ const handle = async (line) => {
     })
     return
   }
+  if (method === 'model/list') {
+    const model = {
+      model: MODEL, displayName: 'Test model', hidden: false, defaultReasoningEffort: 'low', inputModalities: ['text', 'image'],
+      supportedReasoningEfforts: [{ reasoningEffort: 'low', description: 'Fast' }, { reasoningEffort: 'high', description: 'Thorough' }],
+    }
+    reply(id, params?.cursor === 'second'
+      ? { data: [{ ...model, model: 'gpt-other', displayName: 'Other model', inputModalities: ['text'] }], nextCursor: null }
+      : { data: [model, { ...model, model: 'hidden-model', hidden: true }], nextCursor: 'second' })
+    return
+  }
   if (method === 'thread/resume') {
     const threadId = String(params?.threadId ?? 'test-thread-1')
-    log('thread/resume threadId=' + threadId)
+    log('thread/resume threadId=' + threadId + ' cwd=' + params.cwd)
     reply(id, {
       thread: thread(threadId),
       model: MODEL,
@@ -95,16 +119,66 @@ const handle = async (line) => {
     })
     return
   }
+  if (method === 'thread/fork') {
+    log('thread/fork ' + params.threadId + ' through ' + params.lastTurnId)
+    reply(id, { thread: thread(params.threadId + '-fork'), cwd: params.cwd, model: MODEL, modelProvider: PROVIDER })
+    return
+  }
+  if (method === 'thread/inject_items') {
+    log('import ' + JSON.stringify(params.items))
+    log('injection threadId=' + params.threadId)
+    reply(id, {})
+    return
+  }
+  if (method === 'thread/unsubscribe') {
+    log('release ' + params.threadId)
+    reply(id, { status: 'unsubscribed' })
+    return
+  }
   if (method === 'turn/start') {
+    log(`turn/start model=${params?.model} effort=${params?.effort}`)
+    log('input ' + JSON.stringify(params.input))
     await delay()
-    reply(id, { turn: { id: 'turn-1', status: 'inProgress', items: [], itemsView: 'notLoaded' } })
-    const threadId = String(params?.threadId ?? 'test-thread-1')
-    send({ method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn-1', itemId: 'item-1', delta: 'hello ' } })
-    send({ method: 'item/agentMessage/delta', params: { threadId, turnId: 'turn-1', itemId: 'item-1', delta: 'from codex' } })
-    send({
-      method: 'turn/completed',
-      params: { threadId, turn: { id: 'turn-1', status: 'completed', items: [] } },
-    })
+    const threadId = params.threadId
+    const turnId = activeTurn = 'turn-' + ++turnNumber
+    const event = (method, more) => send({ method, params: { threadId, turnId, ...more } })
+    completeTurn = () => {
+      event('item/agentMessage/delta', { itemId: 'item-1', delta: 'hello ' })
+      event('item/agentMessage/delta', { itemId: 'item-1', delta: 'from codex' })
+      event('turn/completed', { turn: { id: turnId, status: 'completed', items: [] } })
+    }
+    reply(id, { turn: { id: turnId, status: 'inProgress', items: [], itemsView: 'notLoaded' } })
+    const text = params.input[0]?.text
+    if (text === 'fixture disconnect') {
+      process.stdout.write('', () => process.exit(0))
+      return
+    }
+    if (text === 'fixture hold') return
+    if (text === 'fixture approval') {
+      const item = { id: 'command-1', type: 'commandExecution', status: 'inProgress', command: 'pwd', cwd: threadCwd }
+      event('item/started', { item })
+      send({ id: 'server-request', method: 'item/commandExecution/requestApproval',
+        params: { threadId, turnId, itemId: item.id, command: item.command, cwd: threadCwd } })
+      continueRequest = () => {
+        event('item/completed', { item: { ...item, status: 'completed', exitCode: 0, aggregatedOutput: threadCwd } })
+        completeTurn()
+      }
+      return
+    }
+    if (text === 'fixture dynamic tool') {
+      send({ id: 'server-request', method: 'item/tool/call',
+        params: { threadId, turnId, callId: 'harness-call-1', namespace: 'harness', tool: 'fixture_echo', arguments: {} } })
+      continueRequest = completeTurn
+      return
+    }
+    event('error', { willRetry: true, error: { message: 'fixture retries' } })
+    completeTurn()
+    return
+  }
+  if (method === 'turn/steer') {
+    log('steer ' + params.expectedTurnId + ' ' + JSON.stringify(params.input))
+    reply(id, { turnId: activeTurn })
+    completeTurn?.()
     return
   }
   if (method === 'turn/interrupt') {
@@ -112,7 +186,7 @@ const handle = async (line) => {
     reply(id, {})
     send({
       method: 'turn/completed',
-      params: { threadId, turn: { id: 'turn-1', status: 'interrupted', items: [] } },
+      params: { threadId, turn: { id: activeTurn, status: 'interrupted', items: [] } },
     })
     return
   }
