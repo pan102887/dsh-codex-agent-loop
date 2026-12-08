@@ -53,7 +53,7 @@ Add these entries to the profile's `cordis.patch.yml` to give this plugin owners
         approvalPolicy: never
 ```
 
-In Desktop, open **Plugins → Agent loop**, choose **Official DSH agent loop** or **Codex app-server**, and save. Quit and reopen Desktop to apply the choice. Keep a native model in `agent-default-model` and set the preferred Codex model under this plugin's `model` field. When the official loop opens a session whose previous Codex model has no registered provider, it selects the native default.
+In Desktop, open **Agent loop** in the left sidebar, choose **Official DSH agent loop** or **Codex app-server**, and save. Quit and reopen Desktop to apply the choice. Keep a native model in `agent-default-model` and set the preferred Codex model under this plugin's `model` field. When the official loop opens a session whose previous Codex model has no registered provider, it selects the native default.
 
 In Codex mode, the model picker lists the signed-in app-server's public models and supported reasoning efforts under **Codex app-server**. The selected model and effort apply to the next turn and survive session recovery.
 

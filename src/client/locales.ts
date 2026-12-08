@@ -1,7 +1,6 @@
 /** Labels for choosing the Agent loop used at the next launch. */
 export const en = {
   title: 'Agent loop',
-  description: 'Choose which Agent loop runs your conversations.',
   backend: 'Agent loop at next launch',
   official: 'Official DSH agent loop',
   codex: 'Codex app-server',
@@ -16,7 +15,6 @@ export const en = {
 /** Chinese labels for the Agent loop control panel. */
 export const zh: Record<keyof typeof en, string> = {
   title: 'Agent 循环',
-  description: '选择负责运行会话的 Agent 循环。',
   backend: '下次启动使用的 Agent 循环',
   official: '官方 DSH Agent 循环',
   codex: 'Codex app-server',

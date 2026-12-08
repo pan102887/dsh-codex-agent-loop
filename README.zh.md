@@ -53,7 +53,7 @@ pnpm add @deepseek-ai/dsh-codex-harness
         approvalPolicy: never
 ```
 
-在 Desktop 打开 **插件 → Agent 循环**，选择 **官方 DSH Agent 循环**或 **Codex app-server**并保存。退出并重新打开 Desktop 即可切换。在 `agent-default-model` 中保留官方循环使用的模型，通过本插件的 `model` 字段配置 Codex 首选模型。官方循环打开旧会话时，如果原 Codex 模型的提供方未注册，就会选择官方循环的默认模型。
+在 Desktop 左侧栏打开 **Agent 循环**，选择 **官方 DSH Agent 循环**或 **Codex app-server**并保存。退出并重新打开 Desktop 即可切换。在 `agent-default-model` 中保留官方循环使用的模型，通过本插件的 `model` 字段配置 Codex 首选模型。官方循环打开旧会话时，如果原 Codex 模型的提供方未注册，就会选择官方循环的默认模型。
 
 在 Codex 模式下，模型选择器的 **Codex app-server** 分组会列出已登录账号可用的公开模型和推理等级。所选模型与推理等级会用于下一轮，并在恢复会话时保留。
 

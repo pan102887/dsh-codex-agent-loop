@@ -1,3 +1,39 @@
+.page {
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 0 clamp(24px, 4vw, 48px) 48px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.content {
+  max-inline-size: 960px;
+  margin-inline: auto;
+}
+
+.header {
+  padding-block-start: 28px;
+  margin-block-end: 24px;
+}
+
+:global([data-platform='darwin']) .header {
+  padding-block-start: calc(28px + var(--dsh-frame-top-clearance, 0px));
+}
+
+.title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 28px;
+}
+
+@media (max-width: 767px) {
+  .page {
+    padding-inline: 20px;
+  }
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -7,6 +43,7 @@
 }
 
 .field select {
+  align-self: flex-start;
   min-block-size: 32px;
   max-inline-size: 100%;
   border: 0.5px solid var(--dsw-alias-border-l4);
