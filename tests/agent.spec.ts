@@ -145,6 +145,24 @@ describe('CodexAgent', () => {
     await handle.dispose()
   })
 
+  it('keeps already streamed text when the user stops the turn', { timeout: 10_000 }, async () => {
+    const env = await setup()
+    const handle = await env.factory.createAgent(env.ctx, { sessionId: SessionId('partial-cancel') })
+    const { agent } = handle
+    const seen = Promise.withResolvers<void>()
+    env.ctx.on('agent/assistant-stream', ({ agent: subject, frame }) => {
+      if (subject === agent && frame.type === 'chunk' && frame.chunk.type === 'text-delta') seen.resolve()
+    })
+    agent.followup(userMessage('fixture partial then hold'))
+    await seen.promise
+    agent.cancel({ kind: 'user' })
+    await agent.whenIdle()
+    const events = eventsOf(agent)
+    expect(lastData(events, 'turn/end')).toMatchObject({ reason: { kind: 'aborted', reason: { kind: 'user' } } })
+    expect(textOf((lastData(events, 'assistant/message') as AssistantData).message)).toBe('partial response')
+    await handle.dispose()
+  })
+
   it('resumes the Session through history projection', { timeout: 10_000 }, async () => {
     const env = await setup()
     const first = await env.factory.createAgent(env.ctx, { sessionId: SessionId('agent-d'), agentOptions: {} })
@@ -158,7 +176,7 @@ describe('CodexAgent', () => {
     await second.agent.whenIdle()
     const log = readFileSync(env.logPath, 'utf8')
     expect(log).not.toContain('thread/resume')
-    expect(log).toContain('import [{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}')
+    expect(log).toContain('{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}')
     await second.dispose()
   })
 

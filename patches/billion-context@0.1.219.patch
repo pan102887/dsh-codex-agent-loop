@@ -1,0 +1,54 @@
+--- a/dist/agent/dsh-native-client.js
++++ b/dist/agent/dsh-native-client.js
+@@ -517,6 +517,29 @@
+-      const load = () => {
+-        void fetch(`${origin}${statusPath}`).then((res) => {
+-          if (res.ok !== true) throw new Error(`HTTP ${typeof res.status === "number" ? res.status : "?"}`);
+-          return res.json();
+-        }).then((raw) => {
+-          if (cancelled) return;
++      let generation = 0;
++      setStatus(void 0);
++      setSessionId(null);
++      const load = async () => {
++        const current = ++generation;
++        let url = `${origin}${statusPath}`;
++        try {
++          let codex = false;
++          if (hostSessionId !== void 0) {
++            const match = await fetch(`/api/codex-harness.thread-status?sessionId=${encodeURIComponent(hostSessionId)}`, { cache: "no-store" });
++            if (match.ok) {
++              const binding = await match.json().catch(() => null);
++              codex = binding?.codex === true;
++              if (codex && typeof binding.threadId !== "string") {
++                if (!cancelled && current === generation) {
++                  setStatus(parseCtxStatus({ ok: true, phase: "pre-first-request" }));
++                  setFetchFailed(false);
++                  setStatusError(void 0);
++                  setSessionId(null);
++                }
++                return;
++              }
++              if (codex) url = `${origin}/__bili/plugin/status?conversationId=${encodeURIComponent(binding.threadId)}`;
++            }
++          }
++          const res = await fetch(url);
++          if (!res.ok && !(codex && res.status === 404)) throw new Error(`HTTP ${res.status}`);
++          const raw = res.ok ? await res.json() : { ok: true, phase: "pre-first-request" };
++          if (cancelled || current !== generation) return;
+@@ -528,2 +551,2 @@
+-        }).catch((err) => {
+-          if (!cancelled) {
++        } catch (err) {
++          if (!cancelled && current === generation) {
+@@ -530,0 +554 @@
++            setSessionId(null);
+@@ -532 +556 @@
+-            setStatusError(describeProbeError(err, `${origin}${statusPath}`));
++            setStatusError(describeProbeError(err, url));
+@@ -534 +558 @@
+-        });
++        }
+@@ -542 +566 @@
+-    }, [origin, reloadTick, statusPath]);
++    }, [hostSessionId, origin, reloadTick, statusPath]);

@@ -50,6 +50,7 @@ const delay = () =>
 
 let threadCwd = ''
 let turnNumber = 0
+let overflowed = false
 let threadNumber = 0
 let activeTurn
 let completeTurn
@@ -153,7 +154,30 @@ const handle = async (line) => {
       process.stdout.write('', () => process.exit(0))
       return
     }
+    if (text === 'fixture token usage') {
+      const first = { inputTokens: 80, cachedInputTokens: 8, outputTokens: 20, reasoningOutputTokens: 3, totalTokens: 100 }
+      const second = { inputTokens: 120, cachedInputTokens: 100, cacheWriteInputTokens: 4, outputTokens: 30, reasoningOutputTokens: 5, totalTokens: 150 }
+      event('thread/tokenUsage/updated', { tokenUsage: { total: first, last: first } })
+      event('thread/tokenUsage/updated', { tokenUsage: { total: first, last: first } })
+      event('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 250 }, last: second } })
+      completeTurn()
+      return
+    }
+    if (text === 'fixture partial then hold') {
+      event('item/agentMessage/delta', { itemId: 'item-1', delta: 'partial response' })
+      return
+    }
     if (text === 'fixture hold') return
+    if ((text === 'fixture overflow once' || text === 'fixture overflow after tool') && !overflowed) {
+      overflowed = true
+      if (text === 'fixture overflow after tool') {
+        const item = { id: 'command-1', type: 'commandExecution', status: 'completed', command: 'pwd', exitCode: 0 }
+        event('item/completed', { item })
+      }
+      const error = { message: 'Context window exceeded', codexErrorInfo: 'contextWindowExceeded' }
+      event('turn/completed', { turn: { id: turnId, status: 'failed', items: [], error } })
+      return
+    }
     if (text === 'fixture approval') {
       const item = { id: 'command-1', type: 'commandExecution', status: 'inProgress', command: 'pwd', cwd: threadCwd }
       event('item/started', { item })
@@ -165,9 +189,13 @@ const handle = async (line) => {
       }
       return
     }
-    if (text === 'fixture dynamic tool') {
+    const tool = text === 'fixture ptc transport' ? 'run_code'
+      : text === 'fixture dynamic tool' ? 'fixture_echo'
+      : text === 'fixture expand tools' || text === 'Show that the Codex loop uses DSH workspace instructions.' ? 'fixture_expand'
+        : text?.startsWith('Tools now available: fixture_expanded.') ? 'fixture_expanded' : undefined
+    if (tool !== undefined) {
       send({ id: 'server-request', method: 'item/tool/call',
-        params: { threadId, turnId, callId: 'harness-call-1', namespace: 'harness', tool: 'fixture_echo', arguments: {} } })
+        params: { threadId, turnId, callId: 'harness-call-' + turnId, namespace: 'harness', tool, arguments: {} } })
       continueRequest = completeTurn
       return
     }

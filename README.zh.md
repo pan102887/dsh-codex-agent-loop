@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-在 Harness Desktop 中使用 Codex 循环，支持会话恢复、工具结果和受支持的附件。Codex 组装提示词并管理上下文。Harness 展示工具活动、处理受支持的审批，并负责执行显式暴露的 Harness 工具。
+在 Harness Desktop 中使用 Codex 循环，支持会话恢复、工具结果和受支持的附件。Harness 从已启用的插件组装指令和运行时上下文。Codex 执行推理及其内部工具循环。Harness 展示工具活动、处理受支持的审批，并负责执行显式暴露的 Harness 工具。
 
 ## 目录
 
@@ -40,7 +40,7 @@ pnpm add @deepseek-ai/dsh-codex-harness
 
 ### 在 cordis.yml 中挂载
 
-在 profile 的 `cordis.patch.yml` 中加入以下配置，由本插件选择 Agent 循环：
+先在 profile 中加载 DSH 的系统提示词和工具服务，再在 `cordis.patch.yml` 中加入以下配置，由本插件选择 Agent 循环：
 
 ```yaml
 - id: agent-loop
@@ -56,6 +56,10 @@ pnpm add @deepseek-ai/dsh-codex-harness
 在 Desktop 左侧栏打开 **Agent 循环**，选择 **官方 DSH Agent 循环**或 **Codex app-server**并保存。退出并重新打开 Desktop 即可切换。在 `agent-default-model` 中保留官方循环使用的模型，通过本插件的 `model` 字段配置 Codex 首选模型。官方循环打开旧会话时，如果原 Codex 模型的提供方未注册，就会选择官方循环的默认模型。
 
 在 Codex 模式下，模型选择器的 **Codex app-server** 分组会列出已登录账号可用的公开模型和推理等级。所选模型与推理等级会用于下一轮，并在恢复会话时保留。
+
+Billion Context 可用自己的 Codex 启动器为 App Server 转发请求。将 `codexAppServer` 指向已安装的 `bili` 可执行文件，并把 `[codex, app-server, --listen, "stdio://"]` 填入 `args`。DSH 原生的 Billion Context 钩子处理 DSH Host 发起的模型请求。每个新的 Codex 线程仍有独立的代理身份，DSH 继续从 Session 日志恢复上下文。
+
+Billion Context 0.1.219 的会话面板可以使用本插件提供的会话与线程映射。在该版本安装目录中用 `patch -p1` 应用[客户端补丁](patches/billion-context@0.1.219.patch)，然后重启 Desktop。面板按 Codex 线程查询，首次代理请求前显示等待状态。更换 Billion Context 安装版本后需使用相应版本的补丁。
 
 ### 配置
 
@@ -92,6 +96,7 @@ pnpm add @deepseek-ai/dsh-codex-harness
 | [`src/agent.ts`](src/agent.ts) | `CodexFactory` 与 `CodexAgent`：按 Agent 派生子进程、followup 与清理。 |
 | [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`：JSON-RPC 线程启动/恢复、轮次、增量流与内置二进制解析。 |
 | [`src/codec.ts`](src/codec.ts) | stdio 链路的换行分隔 JSON-RPC 帧处理。 |
+| [`src/inbox.ts`](src/inbox.ts) | DSH 收件箱投影与队列生命周期事件。 |
 | [`src/projection.ts`](src/projection.ts) | 将当前 Session 会话投影为 Responses 历史项。 |
 
 </details>
@@ -115,11 +120,11 @@ pnpm add @deepseek-ai/dsh-codex-harness
 
 #### 模型可见内容
 
-每次请求前，桥接用 `session.deriveMessages()` 投影 Codex 历史，包括日志中的指令、对话、支持的附件和配对的工具调用与结果。本轮的新输入只发送一次，执行结果写回同一份 Session 日志。
+每个 DSH 步骤开始前先运行 DSH 提示词组装和 `agent/pre-step` 钩子。实时引导消息发送给 Codex 前也会经过 `agent/pre-step`。桥接将获准使用的指令、运行时上下文和输入写入 Session，并与保留的对话、受支持的附件和成对的工具调用一起投影到新 Codex 线程。续聊已有对话且没有系统消息头的旧会话时，桥接会把提示词记录为 developer 消息。回合结束钩子发送的引导消息会在同一回合开启下一步。
 
 #### Token 影响
 
-App-Server 为投影后的历史和新回合计量。每轮重新发送当前历史。
+每轮重新发送当前历史。桥接记录 App Server 上报的各次响应的用量，DSH 以最后一次响应的用量为基础估算当前上下文。
 
 #### KV Cache 影响
 
@@ -129,10 +134,11 @@ App-Server 为投影后的历史和新回合计量。每轮重新发送当前历
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **工具路由** — 使用 `harnessTools` 指定可暴露的 Harness 工具。新 Codex 线程收到这些工具的 schema，调用沿用 Harness 执行器及其校验。桥接回传文本结果，并记录 Codex 命令、文件修改及 MCP 事件。
+- **工具路由** — 使用 `harnessTools` 指定允许的 DSH 工具。标准模式下 Codex 可以直接调用这些工具。PTC 模式下 Codex 调用 DSH 的 `run_code`，其 SDK 与执行均使用同一清单。执行中激活的工具在同一回合的下一 DSH 步骤可用。桥接调用触发 DSH 工具钩子。Codex 的命令、文件修改和 MCP 事件会记入 Session。
 - **审批范围** — `on-request` 和 `untrusted` 将命令与文件修改请求交给 Harness 审批。`never` 拒绝收到的请求。沙箱权限扩展和网络审批请求会被拒绝。
 - **内置二进制仅覆盖一个平台** — 只有 `darwin-arm64` 随附内置二进制；其他平台需从 codex-rs 构建或安装 `codex-app-server` 与 `codex-code-mode-host`，并通过 `codexAppServer` 指向服务端。
 - **实验状态** — 本包是评估中的能力，没有产品支持承诺；其协议与事件可能变更。
+- **请求钩子** — DSH 请求及请求失败监听器在 App Server 调用前后运行。确认发生上下文溢出时，如果监听器改写了 Session 历史，且此次尝试没有调用工具或接受引导，桥接可重试一次。App Server 自行发起内部模型请求，未开放 DSH 的采样参数和 `llm/stream` 中间件。
 - **上下文归属** — Codex 组装执行提示词，并可在回合内压缩。下一轮仍从 Harness 日志读取历史。服务端内部推理状态和后台线程活动限于临时回合。
 
 ### 开发备注

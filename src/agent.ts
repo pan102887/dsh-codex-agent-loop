@@ -1,13 +1,19 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { interruptedTurnClosers, SessionId, SessionLogOffset, SessionPreparation, ToolCallRecovery } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, interruptedTurnClosers, SessionId, SessionLogOffset, SessionPreparation, ToolCallRecovery, canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import type { SessionHandle } from '@deepseek-ai/dsh-session-persistence'
-import { createToolResultMessage, LlmError, MessageId, ToolCallId, type LlmResolvedModelInfo, type ReasoningEffortId, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
+import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import {
+  AssistantStreamAccumulator, CONTEXT_WINDOW_EXCEEDED_CODE, createAssistantMessage, createToolResultMessage,
+  createUserMessage, LlmAttemptId, LlmError, ToolCallId, type LlmFailure, type LlmResolvedModelInfo,
+  type StreamChunk, type ReasoningEffortId, type ToolCallBlock, type ToolSchema, type TokenUsage,
+} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-attachment'
-import type {} from '@deepseek-ai/dsh-tools'
+import { RUN_CODE_NAME, type ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-user-approval'
+import { joinContextSections, renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import { runtimeContextMessage, recordSystemPrompt } from './prompt.ts'
 import type {
-  AssistantMessage,
   Session,
   SessionEvent,
   SessionSeq,
@@ -15,7 +21,7 @@ import type {
   TurnEndReason,
   UserMessage,
 } from '@deepseek-ai/dsh-session'
-import { agentEvents } from '@deepseek-ai/dsh-agent'
+import { agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
 import type {
   Agent,
   AgentCancelCause,
@@ -26,15 +32,20 @@ import type {
   AgentStatus,
   CancelOptions,
   CreateAgentOptions,
-  Inbox,
+  InboxState,
   InboxTarget,
   Model,
   ModelSelection,
+  PreStepDecision,
+  RequestErrorAction,
   ResumeAgentOptions,
 } from '@deepseek-ai/dsh-agent'
 import { CodexHarnessRuntime, CodexHarnessStartError, type HarnessToolSpec } from './harness.ts'
 import { readCodexModels } from './catalog.ts'
-import { approvalRequest, harnessToolRequest, toolNotification } from './items.ts'
+import { CodexInbox, inboxProjectionDefinition } from './inbox.ts'
+
+export { CodexInbox } from './inbox.ts'
+import { approvalRequest, harnessToolRequest, tokenUsageNotification, toolNotification } from './items.ts'
 import { projectCodexContext } from './projection.ts'
 import type { CodexInput, ThreadInfo, Turn, TurnStatus } from './types.ts'
 
@@ -122,12 +133,23 @@ function createCodexTeardown(state: CodexLifecycleState): () => Promise<void> {
 export class CodexFactory implements AgentFactory {
   private standby: CodexHarnessRuntime | undefined
   private catalogProbe: CodexHarnessRuntime | undefined
+  private inboxProjection: Promise<ProjectionHandle<InboxState>> | undefined
 
   constructor(
     private readonly config: CodexFactoryConfig,
     private readonly ctx: Context,
     private readonly routing?: CodexModelRouting,
   ) {}
+
+  /**
+   * Ensure the durable inbox reader is registered before publishing the factory.
+   * @returns When the inbox projection is ready to prepare sessions.
+   */
+  async initializeInbox(): Promise<void> { await this.inboxReader() }
+
+  private inboxReader(): Promise<ProjectionHandle<InboxState>> {
+    return this.inboxProjection ??= this.ctx.sessionProjections.register(inboxProjectionDefinition)
+  }
 
   /**
    * Start the process reserved for the first session opened by this factory.
@@ -195,6 +217,7 @@ export class CodexFactory implements AgentFactory {
    * @returns The published handle; dispose terminates the child.
    */
   async createAgent(ownerCtx: Context, options: CreateAgentOptions): Promise<AgentHandle> {
+    const inbox = await this.inboxReader()
     const id = options.sessionId
     using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, {
       ...(options.meta === undefined ? {} : { meta: options.meta }),
@@ -209,7 +232,7 @@ export class CodexFactory implements AgentFactory {
     })
     try {
       if (stored !== undefined) await appendPreparedEvents(stored, session, 0)
-      return await this.openAgent(ownerCtx, id, preparation, cwd, options, 'startup', stored)
+      return await this.openAgent(ownerCtx, id, preparation, cwd, options, 'startup', stored, inbox.readerFor(session))
     } catch (error: unknown) {
       await stored?.close()
       throw error
@@ -223,6 +246,7 @@ export class CodexFactory implements AgentFactory {
    * @returns The published handle; dispose terminates the child.
    */
   async resume(ownerCtx: Context, options: CodexResumeAgentOptions): Promise<AgentHandle> {
+    const inbox = await this.inboxReader()
     const id = options.resumeSessionId
     const io = options.signal === undefined ? undefined : { signal: options.signal }
     const stored = await this.ctx.get('sessionPersistence')?.open(id, 'write', io)
@@ -230,7 +254,7 @@ export class CodexFactory implements AgentFactory {
       using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, {
         ...(options.seed === undefined ? {} : { seed: options.seed }),
       }))
-      return await this.openAgent(ownerCtx, id, preparation, this.config.cwd ?? process.cwd(), options, 'resume', undefined)
+      return await this.openAgent(ownerCtx, id, preparation, this.config.cwd ?? process.cwd(), options, 'resume', undefined, inbox.readerFor(preparation.session))
     }
     try {
       const restored = await stored.read(0, undefined, io)
@@ -244,7 +268,7 @@ export class CodexFactory implements AgentFactory {
       const session = preparation.session
       await appendPreparedEvents(stored, session, restored.events.length, io)
       const cwd = this.config.cwd ?? session.header.cwd ?? process.cwd()
-      return await this.openAgent(ownerCtx, id, preparation, cwd, options, 'resume', stored)
+      return await this.openAgent(ownerCtx, id, preparation, cwd, options, 'resume', stored, inbox.readerFor(session))
     } catch (error: unknown) {
       await stored.close()
       throw error
@@ -259,6 +283,7 @@ export class CodexFactory implements AgentFactory {
     options: CreateAgentOptions | CodexResumeAgentOptions,
     source: 'startup' | 'resume',
     stored: SessionHandle | undefined,
+    readInbox: () => InboxState,
   ): Promise<AgentHandle> {
     const loopCtx = this.ctx
     const session = preparation.session
@@ -287,7 +312,7 @@ export class CodexFactory implements AgentFactory {
     const adoptScope = (agent: CodexAgent) => this.adoptScope(agent, teardown)
     const unfollowOwner = ownerCtx.effect(function* () {
       const agent = new CodexAgent(
-        loopCtx, id, options.agentOptions ?? {}, session, factoryConfig, cwd, takeStandby(), modelRouting,
+        loopCtx, id, options.agentOptions ?? {}, session, factoryConfig, cwd, readInbox, takeStandby(), modelRouting,
       )
       state.agent = agent
       releaseScope = adoptScope(agent)
@@ -326,17 +351,19 @@ export class CodexFactory implements AgentFactory {
 type CodexPhase =
   | { kind: 'idle' }
   | { kind: 'maintenance'; abort: AbortController; wakeRequested: boolean }
-  | { kind: 'running'; abort: AbortController }
+  | { kind: 'running'; abort: AbortController; wakeRequested: boolean }
 
 type CodexTurnOutcome =
   | { kind: 'text'; text: string }
   | { kind: 'aborted'; reason: TurnEndCancelCause }
-  | { kind: 'error'; error: unknown }
+  | { kind: 'error'; error: unknown; failure?: LlmFailure }
 
 interface CodexCompletion {
   turnId?: string
   early: Map<string, Turn>
-  failure?: string
+  usage: Map<string, { total: number; samples: TokenUsage[] }>
+  failure?: LlmFailure
+  disconnected?: LlmFailure
   resolve: (turn: Turn) => void
 }
 
@@ -364,13 +391,26 @@ export class CodexAgent implements Agent {
   private thread: ThreadInfo | undefined
   private activeTurnId: string | undefined
   private activeTurnText = ''
+  private activeStep = 0
+  private streamRevision = 0
+  private attemptNumber = 0
+  private stream: { id: LlmAttemptId; index: number; accumulator: AssistantStreamAccumulator } | undefined
   private turnPending = false
   private completionWaiter: CodexCompletion | undefined
   private interruptedByUs = false
   private steerPending: Promise<void> | undefined
   private readonly harnessTools: ReadonlySet<string>
-  private turnWork: { abort: AbortController; pending: Set<Promise<unknown>> } | undefined
+  private turnWork: {
+    abort: AbortController
+    pending: Set<Promise<unknown>>
+    mayHaveEffects: boolean
+    usedHarnessTools: boolean
+    toolSet: ResolvedToolSet | undefined
+    exposedTools: ReadonlySet<string>
+    selection: Readonly<ModelSelection>
+  } | undefined
   private readonly openToolItems = new Map<ToolCallId, SessionSeq>()
+  private discoveredDefaultModel: string | undefined
   private readonly configuredModel: string | undefined
 
   constructor(
@@ -380,6 +420,7 @@ export class CodexAgent implements Agent {
     session: Session,
     config: CodexFactoryConfig,
     cwd: string,
+    readInbox: () => InboxState,
     standby?: CodexHarnessRuntime,
     private readonly routing?: CodexModelRouting,
   ) {
@@ -395,14 +436,14 @@ export class CodexAgent implements Agent {
     this.model = new CodexModel(() => {
       const recorded = readModel?.()
       if (recorded?.provider === 'codex') return recorded
-      const model = this.thread?.model ?? this.configuredModel ?? ''
+      const model = this.thread?.model ?? this.configuredModel ?? this.discoveredDefaultModel ?? ''
       if (model === '') return undefined
       return {
         provider: 'codex', model,
         ...(options.provider === 'codex' && options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
       }
     }, (selection) => { session.append('model/selection', selection) })
-    this.inbox = new CodexInbox(session)
+    this.inbox = new CodexInbox(readInbox, session, this.dispatch)
     this.scope = createScope(loopCtx, this)
     this.ctx = this.scope.ctx
   }
@@ -447,12 +488,9 @@ export class CodexAgent implements Agent {
     if (!options.keepInbox) this.inbox.clear()
     const phase = this.phase
     if (phase.kind === 'idle') return
-    if (phase.kind === 'maintenance') {
-      phase.wakeRequested = false
-      phase.abort.abort(cause)
-      return
-    }
+    if (!options.keepInbox || cause.kind === 'disposed') phase.wakeRequested = false
     phase.abort.abort(cause)
+    if (phase.kind === 'maintenance') return
     const turnId = this.activeTurnId
     if (turnId !== undefined) this.interruptActiveTurn(turnId)
   }
@@ -463,7 +501,7 @@ export class CodexAgent implements Agent {
     void this.harness.interrupt(turnId).catch(async (error: unknown) => {
       this.ctx.logger.warn(`Codex could not confirm interruption: ${failureMessage(error)}`)
       await this.harness.close()
-      this.failActiveTurn('Codex stopped after an unsuccessful interrupt. Reopen the session to continue.')
+      this.failActiveTurn({ message: 'Codex stopped after an unsuccessful interrupt. Reopen the session to continue.', code: 'UNKNOWN' })
     })
   }
 
@@ -472,10 +510,9 @@ export class CodexAgent implements Agent {
    * @returns A promise that settles when the driver returns to idle.
    */
   async whenIdle(): Promise<void> {
-    let activity = this.activityDone
+    let activity: Promise<void>
     do {
-      await activity
-      activity = this.activityDone
+      await (activity = this.activityDone)
     } while (activity !== this.activityDone)
   }
 
@@ -518,8 +555,10 @@ export class CodexAgent implements Agent {
    * @param wakeup Whether to wake the driver.
    */
   send(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
-    this.inbox.splice(target, Infinity, 0, [message])
-    if (wakeup && !this.disposed) this.wakeDriver()
+    const phase = this.phase
+    const wakingAfterAbort = wakeup && phase.kind !== 'idle' && phase.abort.signal.aborted
+    this.inbox.splice(wakingAfterAbort ? 'next-turn' : target, Infinity, 0, [message])
+    if (wakeup && !this.disposed) this.wakeDriver(wakingAfterAbort)
   }
 
   /**
@@ -534,19 +573,16 @@ export class CodexAgent implements Agent {
     this.registerNotifications()
   }
 
-  private async resolveToolSpecs(signal: AbortSignal, modelSelection: Readonly<ModelSelection> | undefined): Promise<HarnessToolSpec[]> {
-    if (this.harnessTools.size === 0) return []
-    const tools = this.loopCtx.get('tools')
-    if (tools === undefined) throw new CodexHarnessStartError('Load the Harness tools service to expose configured Codex tools.')
-    if (modelSelection === undefined) throw new CodexHarnessStartError('Select a Codex model before exposing Harness tools.')
-    const toolSet = await tools.resolve({ agent: this, modelSelection, signal })
-    try {
-      return tools.schemas(this, toolSet).filter(tool => this.harnessTools.has(tool.name)).map(tool => ({
-        namespace: 'harness', name: tool.name, description: tool.description, inputSchema: tool.parameters,
-      }))
-    } finally {
-      toolSet.dispose()
-    }
+  private resolveToolSpecs(schemas: readonly ToolSchema[], admitted: ReadonlySet<string>): HarnessToolSpec[] {
+    if (admitted.size === 0) return []
+    return schemas.filter(tool => tool.name === RUN_CODE_NAME || admitted.has(tool.name)).map(tool => ({
+      namespace: 'harness',
+      name: tool.name,
+      description: tool.name === RUN_CODE_NAME
+        ? tool.description + ' Each program uses the current DSH step’s tool list. If a tool enables more DSH tools, finish the current response so DSH can refresh the list for the next step.'
+        : tool.description,
+      inputSchema: tool.parameters,
+    }))
   }
 
   /**
@@ -575,16 +611,18 @@ export class CodexAgent implements Agent {
     }
   }
 
-  private wakeDriver(): void {
+  private wakeDriver(wakingAfterAbort = false): void {
     const phase = this.phase
-    if (phase.kind === 'maintenance') {
-      phase.wakeRequested = true
+    if (phase.kind !== 'idle') {
+      const disposing = phase.abort.signal.aborted && cancelCauseOf(phase.abort.signal).kind === 'disposed'
+      if ((phase.kind === 'maintenance' || wakingAfterAbort) && !disposing) {
+        phase.wakeRequested = true
+      }
       return
     }
-    if (phase.kind === 'running') return
     const done = Promise.withResolvers<void>()
     this.activityDone = done.promise
-    this.setPhase({ kind: 'running', abort: new AbortController() })
+    this.setPhase({ kind: 'running', abort: new AbortController(), wakeRequested: false })
     this.loopCtx.agents.withInitiator(this, () => this.kick()).then(
       () => { done.resolve() },
       (error: unknown) => { done.reject(error) },
@@ -592,145 +630,325 @@ export class CodexAgent implements Agent {
   }
 
   private async kick(): Promise<void> {
+    let first = true
     while (true) {
       const phase = this.phase
       if (phase.kind !== 'running' || this.disposed) return
+      if (phase.abort.signal.aborted) {
+        this.setPhase({ kind: 'idle' })
+        if (phase.wakeRequested && this.inbox.hasPending) this.wakeDriver()
+        return
+      }
       const turn = this.lastTurn + 1
-      const messages = this.inbox.claim('next-turn', turn)
-      if (messages.length === 0) {
+      if (!(first ? this.inbox.hasPending : this.inbox.nextTurn.length > 0)) {
         this.setPhase({ kind: 'idle' })
         return
       }
+      first = false
       this.lastTurn = turn
-      await this.runTurn(turn, [...this.inbox.claim('next-step', turn), ...messages])
+      await this.runTurn(turn)
     }
   }
 
-  private async runTurn(turn: number, messages: UserMessage[]): Promise<void> {
-    const step = 1
-    const history = this.session.deriveMessages()
-    let reason: TurnEndReason = { kind: 'error', error: { message: 'codex turn failed', code: 'UNKNOWN' } }
-    let assistantText = ''
-    let stepStarted = false
-    const work = { abort: new AbortController(), pending: new Set<Promise<unknown>>() }
+  private async runTurn(turn: number): Promise<void> {
+    this.activeStep = 0
+    let reason: TurnEndReason = { kind: 'completed' }
+    this.session.append('turn/start', { turn })
+    const phase = this.phase
+    try {
+      if (phase.kind !== 'running') return
+      const { signal } = phase.abort
+      signal.throwIfAborted()
+      const exposedTools = new Set<string>()
+      let messages = this.inbox.claim('next-turn', turn)
+      while (messages.length > 0) {
+        signal.throwIfAborted()
+        const stepReason = await this.runStep(turn, this.activeStep + 1, messages, signal, exposedTools)
+        if (stepReason === undefined) break
+        reason = stepReason
+        if (reason.kind !== 'completed') break
+        if (this.inbox.nextStep.length === 0) {
+          await this.dispatch.serial('agent/turn-stopping', { turn, signal })
+          signal.throwIfAborted()
+        }
+        messages = this.inbox.claim('next-step', turn)
+      }
+    } catch (error: unknown) {
+      if (phase.kind === 'running' && phase.abort.signal.aborted) {
+        reason = { kind: 'aborted', reason: cancelCauseOf(phase.abort.signal) }
+      } else {
+        const failure = error instanceof LlmError ? error.failure : { message: failureMessage(error), code: 'UNKNOWN' }
+        reason = { kind: 'error', error: failure }
+        this.dispatch.emit('agent/error', { turn, step: this.activeStep || 1, error: failure })
+      }
+    } finally {
+      this.session.append('turn/end', { turn, reason })
+    }
+  }
+
+  private async selectForStep(signal: AbortSignal): Promise<Readonly<ModelSelection>> {
+    if (this.model.current() === undefined) {
+      const thread = await this.harness.startThread({ ephemeral: true })
+      try {
+        signal.throwIfAborted()
+        if (!thread.model) throw new CodexHarnessStartError('Select a Codex model before starting the turn.')
+        this.discoveredDefaultModel = thread.model
+      } finally {
+        await this.harness.releaseThread()
+      }
+    }
+    const selection = this.model.current()
+    if (selection === undefined) throw new CodexHarnessStartError('Select a Codex model before starting the turn.')
+    const reasoningEffort = selection.reasoningEffort ?? this.routing?.defaultEffort(selection.model)
+    return Object.freeze({ ...selection, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
+  }
+
+  private async runStep(
+    turn: number, step: number, messages: UserMessage[], signal: AbortSignal, exposedTools: Set<string>,
+  ): Promise<TurnEndReason | undefined> {
+    const selection = await this.selectForStep(signal)
+    const toolRuntime = this.loopCtx.get('tools')
+    const toolSet = await toolRuntime?.resolve({ agent: this, modelSelection: selection, signal })
+    try {
+      const systemPrompt = this.loopCtx.get('systemPrompt')
+      const admittedTools = toolSet === undefined ? undefined : {
+        dispose: () => {},
+        view: (scope: Parameters<ResolvedToolSet['view']>[0]) => new Map(
+          [...toolSet.view(scope)].filter(([name]) => this.harnessTools.has(name)),
+        ),
+      }
+      const assemblyContext = {
+        ...assembleContextFor(this, signal), modelSelection: selection,
+        ...(admittedTools === undefined ? {} : { toolSet: admittedTools }),
+      }
+      const assembly = await systemPrompt?.assemble(assemblyContext)
+      signal.throwIfAborted()
+      const decision = await this.dispatch.waterfall(
+        'agent/pre-step', { messages, turn, step, signal, modelSelection: selection },
+        (): Promise<PreStepDecision> => {
+          const sections = assembly === undefined ? [] : renderContextSections(assembly)
+          const context = runtimeContextMessage(this.session, joinContextSections(sections), sections)
+          return Promise.resolve({ kind: 'enter', messages: context === undefined ? messages : [...messages, context] })
+        },
+      )
+      signal.throwIfAborted()
+      if (decision.kind === 'reject') return { kind: 'blocked' }
+      if (decision.messages.length === 0) return undefined
+      this.activeStep = step
+      this.session.append('step/start', { turn, step })
+      try {
+        const config = await this.prepareRequest(turn, step, selection, signal)
+        const admittedNames = new Set(admittedTools?.view(this).keys())
+        const dynamicTools = this.resolveToolSpecs(assembly?.tools ?? [], admittedNames)
+        for (const name of admittedNames) exposedTools.add(name)
+        const context = assembly === undefined || systemPrompt === undefined ? undefined
+          : systemPrompt.refreshContext(assembly, assemblyContext)
+        const admitted = [...decision.messages]
+        if (context !== undefined) {
+          recordSystemPrompt(this.session, turn, step, renderPrompt(context))
+          const sections = renderContextSections(context)
+          const current = runtimeContextMessage(this.session, joinContextSections(sections), sections)
+          const contextIndex = admitted.findIndex(message => message.source.kind === 'runtime-context')
+          if (contextIndex === -1) {
+            if (current !== undefined) admitted.push(current)
+          } else {
+            admitted.splice(contextIndex, 1, ...(current === undefined ? [] : [current]))
+          }
+        }
+        this.session.append('model/selection', selection)
+        for (const message of admitted) {
+          this.session.append('user/message', message, { surfaceOp: 'append' })
+        }
+        const admittedIds = new Set(admitted.map(message => message.id))
+        const header = canonicalHeader({
+          config,
+          ...(dynamicTools.length === 0 ? {} : { tools: dynamicTools.map(({ name, description, inputSchema }) => ({
+            name, description, parameters: inputSchema,
+          })) }),
+        })
+        const previousHeader = this.session.requestHeader()
+        const headerReason = previousHeader === undefined ? 'initial'
+          : headerEquals(header, previousHeader) ? 'series' : 'change'
+        this.session.append('request/header', {
+          header, reason: headerReason,
+          ...(headerReason !== 'series' || decision.startsRequestSeries === true ? { startsSeries: true } : {}),
+        })
+        const previousContext = this.session.requestContext()
+        if (previousContext?.provider !== config.provider || previousContext.model !== config.model) {
+          this.session.append('request/context', { provider: config.provider, model: config.model })
+        }
+        let retry = false
+        while (true) {
+          const surface = this.session.deriveMessages()
+          const input = surface.filter((message): message is UserMessage => message.role === 'user' && admittedIds.has(message.id))
+          if (input.length === 0) throw new CodexHarnessStartError('No admitted input remains on the session surface.')
+          const history = surface.filter(message => !admittedIds.has(message.id))
+          const { outcome, mayHaveEffects, usedHarnessTools } =
+            await this.runAttempt(history, input, signal, selection, dynamicTools, admittedTools)
+          if (outcome.kind === 'text') {
+            if (usedHarnessTools && toolRuntime !== undefined) {
+              await this.queueToolExpansion(toolRuntime, selection, signal, exposedTools)
+            }
+            return { kind: 'completed' }
+          }
+          if (outcome.kind === 'aborted') return { kind: 'aborted', reason: outcome.reason }
+          if (outcome.failure === undefined) throw outcome.error
+          const failure = outcome.failure
+          const generation = this.session.surface.contentGeneration
+          const action = await this.dispatch.waterfall(
+            'agent/request-error', { turn, step, provider: config.provider, failure, retryPolicy: undefined, signal },
+            (): Promise<RequestErrorAction> => Promise.resolve(undefined),
+          )
+          signal.throwIfAborted()
+          // A fresh thread can retry a confirmed overflow only after a durable rewrite and before tool effects or live steering.
+          if (action?.kind !== 'retry' || failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || retry
+            || mayHaveEffects || this.session.surface.contentGeneration === generation) {
+            throw new LlmError(failure.message, failure.code, failure)
+          }
+          retry = true
+          await this.prepareRequest(turn, step, selection, signal)
+          this.session.append('request/header', { header, reason: 'series' })
+        }
+      } finally {
+        this.session.append('step/end', { turn, step })
+      }
+    } finally {
+      toolSet?.dispose()
+    }
+  }
+
+  private async queueToolExpansion(
+    tools: Context['tools'], modelSelection: Readonly<ModelSelection>, signal: AbortSignal, exposedTools: Set<string>,
+  ): Promise<void> {
+    const current = await tools.resolve({ agent: this, modelSelection, signal })
+    try {
+      signal.throwIfAborted()
+      const added = [...current.view(this).keys()].filter(name => this.harnessTools.has(name) && !exposedTools.has(name))
+      if (added.length === 0) return
+      for (const name of added) exposedTools.add(name)
+      this.inject(createUserMessage({
+        source: { kind: 'tool-registry' },
+        content: [{ type: 'text', text: `Tools now available: ${added.join(', ')}. Continue the current task if needed.` }],
+      }))
+    } finally {
+      current.dispose()
+    }
+  }
+
+  private async prepareRequest(turn: number, step: number, selection: Readonly<ModelSelection>, signal: AbortSignal) {
+    const proposal = await this.dispatch.waterfall('agent/request', { turn, step, signal }, () => Promise.resolve(Object.freeze({
+      ...selection,
+      ...(this.options.maxTokens === undefined ? {} : { maxTokens: this.options.maxTokens }),
+    })))
+    signal.throwIfAborted()
+    if (proposal.provider !== selection.provider || proposal.model !== selection.model
+      || proposal.reasoningEffort !== selection.reasoningEffort) {
+      throw new CodexHarnessStartError('The request hook changed the captured Codex model or reasoning effort.')
+    }
+    if (proposal.maxTokens !== undefined || proposal.temperature !== undefined || proposal.stop !== undefined) {
+      throw new CodexHarnessStartError('Codex App Server does not support per-request maxTokens, temperature, or stop controls.')
+    }
+    return proposal
+  }
+
+  private async runAttempt(
+    history: ReturnType<Session['deriveMessages']>, messages: UserMessage[], signal: AbortSignal,
+    selection: Readonly<ModelSelection>, dynamicTools: readonly HarnessToolSpec[], toolSet: ResolvedToolSet | undefined,
+  ): Promise<{ outcome: CodexTurnOutcome; mayHaveEffects: boolean; usedHarnessTools: boolean }> {
+    const work = {
+      abort: new AbortController(),
+      pending: new Set<Promise<unknown>>(),
+      mayHaveEffects: false,
+      usedHarnessTools: false,
+      toolSet,
+      exposedTools: new Set(dynamicTools.map(tool => tool.name)),
+      selection,
+    }
     this.turnWork = work
     const recovery = new ToolCallRecovery()
     const stopRecovery = this.ctx.on('session/event', (session, event) => {
       if (session === this.session) recovery.observe(event)
     })
-    this.activeTurnId = undefined
     this.activeTurnText = ''
-    this.turnPending = true
     this.interruptedByUs = false
     try {
-      this.session.append('turn/start', { turn })
-      this.session.append('step/start', { turn, step })
-      stepStarted = true
-      for (const message of messages) {
-        this.session.append('user/message', message, { surfaceOp: 'append' })
-      }
-      const chosen = this.model.current()
-      const effort = chosen?.reasoningEffort ?? (chosen === undefined ? undefined : this.routing?.defaultEffort(chosen.model))
-      const selection = chosen === undefined || effort === undefined ? chosen : { ...chosen, reasoningEffort: effort }
-      if (selection !== undefined) this.session.append('model/selection', selection)
-      const phase = this.phase
-      if (phase.kind === 'maintenance') {
-        reason = { kind: 'aborted', reason: cancelCauseOf(phase.abort.signal) }
-      } else if (phase.kind === 'idle') {
-        reason = { kind: 'aborted', reason: { kind: 'disposed' } }
-      } else {
-        const outcome = await this.driveCodexTurn(history, messages, phase.abort.signal, selection)
-        if (outcome.kind === 'text') {
-          assistantText = outcome.text
-          reason = { kind: 'completed' }
-        } else if (outcome.kind === 'aborted') {
-          reason = { kind: 'aborted', reason: outcome.reason }
-        } else {
-          const message = failureMessage(outcome.error)
-          reason = { kind: 'error', error: { message, code: 'UNKNOWN' } }
-          this.dispatch.emit('agent/error', { turn, step, error: { message, code: 'UNKNOWN' } })
-        }
-        if (assistantText !== '') {
-          const model = selection?.model ?? this.thread?.model ?? this.configuredModel ?? ''
-          const message: AssistantMessage = {
-            id: `codex-${String(this.id)}-assistant-${turn}-${step}` as AssistantMessage['id'],
-            role: 'assistant',
-            content: [{ type: 'text', text: assistantText }],
-            source: { kind: 'model', provider: 'codex', model },
-          }
-          this.session.append('assistant/message', { turn, step, message, stream: [] }, { surfaceOp: 'append' })
-        }
-      }
+      const outcome = await this.driveCodexTurn(history, messages, signal, selection, dynamicTools)
+      this.settleStream(outcome, selection)
+      return { outcome, mayHaveEffects: work.mayHaveEffects, usedHarnessTools: work.usedHarnessTools }
     } catch (error: unknown) {
-      const message = failureMessage(error)
-      reason = { kind: 'error', error: { message, code: 'UNKNOWN' } }
-      this.dispatch.emit('agent/error', { turn, step, error: { message, code: 'UNKNOWN' } })
+      this.settleStream({ kind: 'error', error }, selection)
+      throw error
     } finally {
-      work.abort.abort()
-      this.turnWork = undefined
-      await Promise.allSettled([...work.pending, this.steerPending])
-      stopRecovery()
-      for (const event of recovery.results()) {
-        this.session.append('tool/result', event.data, {
-          surfaceOp: 'append',
-          ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
-        })
-      }
-      this.openToolItems.clear()
-      try {
-        await this.harness.releaseThread()
-      } catch (error: unknown) {
-        this.ctx.logger.warn(`Codex could not release its temporary thread: ${failureMessage(error)}`)
-        await this.harness.close()
-      } finally {
-        this.thread = undefined
-      }
       this.activeTurnId = undefined
       this.turnPending = false
+      this.turnWork = undefined
       this.completionWaiter = undefined
-      if (stepStarted) this.session.append('step/end', { turn, step })
-      this.session.append('turn/end', { turn, reason })
+      work.abort.abort()
+      try {
+        await Promise.allSettled([...work.pending, this.steerPending])
+        for (const event of recovery.results()) {
+          this.session.append('tool/result', event.data, {
+            surfaceOp: 'append',
+            ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs }),
+          })
+        }
+      } finally {
+        stopRecovery()
+        this.openToolItems.clear()
+        this.thread = undefined
+        try {
+          await this.harness.releaseThread()
+        } catch (error: unknown) {
+          this.ctx.logger.warn(`Codex could not release its temporary thread: ${failureMessage(error)}`)
+          await this.harness.close()
+        }
+      }
     }
   }
 
   private async driveCodexTurn(
-    history: ReturnType<Session['deriveMessages']>, messages: UserMessage[], signal: AbortSignal, selection: Readonly<ModelSelection> | undefined,
+    history: ReturnType<Session['deriveMessages']>, messages: UserMessage[], signal: AbortSignal,
+    selection: Readonly<ModelSelection>, dynamicTools: readonly HarnessToolSpec[],
   ): Promise<CodexTurnOutcome> {
     if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
-    const model = selection?.model ?? this.configuredModel
+    const model = selection.model
     const input = await this.encodeMessages(messages, signal, model)
     const context = await projectCodexContext(history, {
       fileText: ref => this.loopCtx.llm.fileRequestText(ref),
       imageUrl: async (ref) => {
         const attachments = this.loopCtx.get('attachments')
-        if (attachments === undefined || model === undefined || !await this.routing?.supportsImages(model, signal)) return undefined
+        if (attachments === undefined || !await this.routing?.supportsImages(model, signal)) return undefined
         const image = await attachments.readImage(ref, signal)
         return `data:${image.ref.mediaType};base64,${Buffer.from(image.data).toString('base64')}`
       },
     })
-    const dynamicTools = await this.resolveToolSpecs(signal, selection)
     if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
-    this.thread = await this.harness.startThread({ ...(model === undefined ? {} : { model }), dynamicTools, ephemeral: true })
+    this.thread = await this.harness.startThread({ model, dynamicTools, ephemeral: true })
     if (context.length > 0 && !cancelled(signal)) await this.harness.importDialogue(context)
     if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
     const completion = Promise.withResolvers<Turn>()
-    const waiter: CodexCompletion = { early: new Map(), resolve: completion.resolve }
+    const waiter: CodexCompletion = { early: new Map(), usage: new Map(), resolve: completion.resolve }
     this.completionWaiter = waiter
+    this.startStream()
+    this.turnPending = true
     let started: Turn
     try {
-      started = await this.harness.startTurn(input, selection === undefined ? undefined : {
+      started = await this.harness.startTurn(input, {
         model: selection.model,
         ...(selection.reasoningEffort === undefined ? {} : { effort: selection.reasoningEffort }),
       })
     } catch (error: unknown) {
       if (cancelled(signal)) return { kind: 'aborted', reason: cancelCauseOf(signal) }
-      return { kind: 'error', error }
+      return { kind: 'error', error, failure: { code: 'UNKNOWN', message: failureMessage(error) } }
     }
     this.activeTurnId = started.id
+    appendPluginRecord(this.session, 'plugin:codex-harness/thread/observed', {
+      sessionId: this.id, threadId: this.thread.id,
+    })
     if (started.status !== 'inProgress') return this.outcomeOf(started, signal)
     const early = waiter.early.get(started.id)
     if (early !== undefined) return this.outcomeOf(early, signal)
-    if (waiter.failure !== undefined) return { kind: 'error', error: new Error(waiter.failure) }
+    if (waiter.disconnected !== undefined) return { kind: 'error', error: new LlmError(waiter.disconnected.message, waiter.disconnected.code), failure: waiter.disconnected }
     waiter.turnId = started.id
     if (cancelled(signal)) this.interruptActiveTurn(started.id)
     else this.flushSteering()
@@ -739,10 +957,12 @@ export class CodexAgent implements Agent {
 
   private outcomeOf(turn: Turn, signal: AbortSignal): CodexTurnOutcome {
     if (signal.aborted) return { kind: 'aborted', reason: cancelCauseOf(signal) }
+    if (this.turnWork !== undefined && turn.items.some(mayHaveEffects)) this.turnWork.mayHaveEffects = true
     const status: TurnStatus = turn.status
     if (status === 'completed') return { kind: 'text', text: this.activeTurnText }
     if (status === 'failed') {
-      return { kind: 'error', error: new Error(turn.error?.message ?? 'codex turn failed') }
+      const failure = turn.error == null ? this.completionWaiter?.failure ?? codexFailure(undefined) : codexFailure(turn.error)
+      return { kind: 'error', error: new LlmError(failure.message, failure.code, failure), failure }
     }
     if (status === 'interrupted') {
       return { kind: 'aborted', reason: { kind: 'parent' } }
@@ -775,46 +995,67 @@ export class CodexAgent implements Agent {
     const turnId = this.activeTurnId
     const work = this.turnWork
     if (turnId === undefined || work === undefined || this.steerPending !== undefined || this.inbox.nextStep.length === 0) return
+    const phase = this.phase
+    if (phase.kind !== 'running' || phase.abort.signal.aborted) return
     const turn = this.lastTurn
+    const step = this.activeStep
+    const signal = AbortSignal.any([work.abort.signal, phase.abort.signal])
     const messages = this.inbox.claim('next-step', turn)
-    this.steerPending = (async () => {
+    this.steerPending = Promise.resolve().then(async () => {
+      let decision: PreStepDecision
       try {
-        const input = await this.encodeMessages(messages, work.abort.signal, this.model.current()?.model)
-        await this.harness.steerTurn(turnId, input)
-        for (const message of messages) this.session.append('user/message', message, { surfaceOp: 'append' })
+        decision = await this.dispatch.waterfall(
+          'agent/pre-step', { messages, turn, step, modelSelection: work.selection, signal },
+          (): Promise<PreStepDecision> => Promise.resolve({ kind: 'enter', messages }),
+        )
       } catch (cause: unknown) {
-        this.ctx.logger.warn(`Codex did not accept steering input: ${failureMessage(cause)}`)
-        if (!this.disposed && !(this.phase.kind === 'running' && this.phase.abort.signal.aborted)) {
+        if (!signal.aborted) this.dispatch.emit('agent/error', { turn, step, error: cause })
+        return
+      }
+      if (decision.kind === 'reject' || decision.messages.length === 0 || phase.abort.signal.aborted) return
+
+      try {
+        signal.throwIfAborted()
+        const input = await this.encodeMessages(decision.messages, signal, work.selection.model)
+        signal.throwIfAborted()
+        work.mayHaveEffects = true
+        await this.harness.steerTurn(turnId, input)
+        for (const message of decision.messages) this.session.append('user/message', message, { surfaceOp: 'append' })
+      } catch (cause: unknown) {
+        if (!this.disposed && !phase.abort.signal.aborted) {
+          if (!signal.aborted) this.ctx.logger.warn(`Codex did not accept steering input: ${failureMessage(cause)}`)
           this.inbox.splice('next-turn', 0, 0, messages)
         }
       }
-    })().finally(() => {
+    }).finally(() => {
       this.steerPending = undefined
       this.flushSteering()
     })
   }
 
   private advertiseToolCall(call: ToolCallBlock): void {
-    const message: AssistantMessage = {
-      id: MessageId(`codex-${this.id}-tool-${this.lastTurn}-${call.id}`),
-      role: 'assistant',
-      source: { kind: 'model', provider: 'codex', model: this.model.current()?.model ?? this.configuredModel ?? '' },
+    const message = createAssistantMessage({
+      source: { provider: 'codex', model: this.model.current()?.model ?? this.configuredModel ?? '' },
       content: [call],
-    }
-    this.session.append('assistant/message', { turn: this.lastTurn, step: 1, message, stream: [] }, { surfaceOp: 'append' })
+    })
+    this.session.append('assistant/message', { turn: this.lastTurn, step: this.activeStep, message, stream: [] }, { surfaceOp: 'append' })
   }
 
   private recordToolResult(callId: ToolCallId, callSeq: SessionSeq, text: string, isError: boolean): void {
     const message = createToolResultMessage({ callId, content: [{ type: 'text', text }], isError })
-    this.session.append('tool/result', { turn: this.lastTurn, step: 1, message }, {
+    this.session.append('tool/result', { turn: this.lastTurn, step: this.activeStep, message }, {
       surfaceOp: 'append', sourceEventSeqs: [callSeq],
     })
   }
 
   private recordToolItem(params: unknown, completed: boolean): void {
+    const work = this.turnWork
+    if (work === undefined || !this.matchesAttempt(params)) return
+    if (typeof params === 'object' && params !== null && 'item' in params && mayHaveEffects(params.item)) {
+      work.mayHaveEffects = true
+    }
     const parsed = toolNotification.safeParse(params)
-    if (!parsed.success || this.turnWork === undefined || parsed.data.threadId !== this.thread?.id) return
-    if (this.activeTurnId !== undefined && parsed.data.turnId !== this.activeTurnId) return
+    if (!parsed.success || parsed.data.threadId !== this.thread?.id) return
     const { item } = parsed.data
     if (item.type === 'dynamicToolCall' && item.namespace === 'harness') return
     const callId = ToolCallId(item.id)
@@ -827,7 +1068,7 @@ export class CodexAgent implements Agent {
         : item.type === 'fileChange' ? { changes: item.changes } : item.arguments ?? {}
       const raw = JSON.stringify(args)
       this.advertiseToolCall({ type: 'tool-call', id: callId, name, arguments: raw })
-      callSeq = this.session.append('tool/call', { turn: this.lastTurn, step: 1, callId, name, arguments: raw }).seq
+      callSeq = this.session.append('tool/call', { turn: this.lastTurn, step: this.activeStep, callId, name, arguments: raw }).seq
       this.openToolItems.set(callId, callSeq)
     }
     if (!completed) return
@@ -859,34 +1100,31 @@ export class CodexAgent implements Agent {
   private async executeHarnessTool(params: unknown, signal: AbortSignal) {
     const request = harnessToolRequest.safeParse(params)
     const tools = this.loopCtx.get('tools')
+    const work = this.turnWork
     if (!request.success || tools === undefined || request.data.threadId !== this.thread?.id
       || (this.activeTurnId !== undefined && request.data.turnId !== this.activeTurnId)
-      || !this.harnessTools.has(request.data.tool)) {
+      || !work?.exposedTools.has(request.data.tool)) {
       return { success: false, contentItems: [{ type: 'inputText', text: 'This Harness tool is unavailable in the current thread.' }] }
     }
     const { callId, tool, arguments: args } = request.data
-    const modelSelection = this.model.current()
-    if (modelSelection === undefined) throw new CodexHarnessStartError('Select a Codex model before calling Harness tools.')
-    const toolSet = await tools.resolve({ agent: this, modelSelection, signal })
-    try {
-      const call: ToolCallBlock = { type: 'tool-call', id: ToolCallId(callId), name: tool, arguments: JSON.stringify(args ?? {}) }
-      this.advertiseToolCall(call)
-      const batch = await tools.execute({
-        agent: this,
-        signal,
-        toolSet,
-        log: { turn: this.lastTurn, step: 1 },
-        calls: [call],
-      })
-      const result = batch.results[0]?.result
-      if (result === undefined || !result.content.every(block => block.type === 'text')) {
-        return { success: false, contentItems: [{ type: 'inputText', text: 'The Harness tool did not return a supported text result.' }] }
-      }
-      for (const context of batch.additionalContexts) this.inject(context)
-      return { success: !result.isError, contentItems: result.content.map(block => ({ type: 'inputText', text: block.text })) }
-    } finally {
-      toolSet.dispose()
+    const toolSet = work.toolSet
+    if (toolSet === undefined) throw new CodexHarnessStartError('The Codex step has no admitted Harness tools.')
+    const call: ToolCallBlock = { type: 'tool-call', id: ToolCallId(callId), name: tool, arguments: JSON.stringify(args ?? {}) }
+    this.advertiseToolCall(call)
+    const batch = await tools.execute({
+      agent: this,
+      signal,
+      toolSet,
+      log: { turn: this.lastTurn, step: this.activeStep },
+      calls: [call],
+    })
+    work.usedHarnessTools = true
+    const result = batch.results[0]?.result
+    if (result === undefined || !result.content.every(block => block.type === 'text')) {
+      return { success: false, contentItems: [{ type: 'inputText', text: 'The Harness tool did not return a supported text result.' }] }
     }
+    for (const context of batch.additionalContexts) this.inject(context)
+    return { success: !result.isError, contentItems: result.content.map(block => ({ type: 'inputText', text: block.text })) }
   }
 
   private answerServerRequest(method: string, params: unknown): unknown {
@@ -900,9 +1138,94 @@ export class CodexAgent implements Agent {
       return { success: false, contentItems: [{ type: 'inputText', text: 'The Codex turn is no longer active.' }] }
     }
     const signal = AbortSignal.any([work.abort.signal, phase.abort.signal])
+    work.mayHaveEffects = true
     const pending = isApproval ? this.answerApproval(method, params, signal) : this.executeHarnessTool(params, signal)
     work.pending.add(pending)
     return pending.finally(() => { work.pending.delete(pending) })
+  }
+
+  private startStream(): void {
+    const id = LlmAttemptId(`${this.id}:codex:${++this.attemptNumber}`)
+    this.stream = { id, index: 0, accumulator: new AssistantStreamAccumulator() }
+    this.dispatch.emit('agent/assistant-stream', {
+      frame: { type: 'start', attemptId: id, revision: ++this.streamRevision, turn: this.lastTurn, step: this.activeStep },
+    })
+  }
+
+  private pushStream(chunk: StreamChunk): void {
+    const stream = this.stream
+    if (stream === undefined) return
+    const timed = stream.accumulator.push({ time: Date.now(), chunk })
+    this.dispatch.emit('agent/assistant-stream', {
+      frame: { type: 'chunk', attemptId: stream.id, revision: ++this.streamRevision, index: stream.index++, ...timed },
+    })
+  }
+
+  private recordTokenUsage(params: unknown): void {
+    const waiter = this.completionWaiter
+    if (waiter === undefined || !this.turnPending || !this.matchesAttempt(params)) return
+    const result = tokenUsageNotification.safeParse(params)
+    if (!result.success) return
+    const { threadId, turnId, tokenUsage } = result.data
+    if (threadId !== this.thread?.id) return
+    const previous = waiter.usage.get(turnId)
+    const total = tokenUsage.total.totalTokens
+    const { inputTokens, cachedInputTokens, cacheWriteInputTokens = 0, outputTokens, reasoningOutputTokens, totalTokens } = tokenUsage.last
+    if (totalTokens === 0 || total <= (previous?.total ?? 0)
+      || cachedInputTokens + cacheWriteInputTokens > inputTokens || reasoningOutputTokens > outputTokens) return
+    const samples = previous?.samples ?? []
+    samples.push({
+      inputTokens: inputTokens - cachedInputTokens - cacheWriteInputTokens,
+      outputTokens,
+      cacheReadTokens: cachedInputTokens,
+      ...(cacheWriteInputTokens === 0 ? {} : { cacheWriteTokens: cacheWriteInputTokens }),
+      reasoningTokens: reasoningOutputTokens,
+      ...(totalTokens === inputTokens + outputTokens ? { totalTokens } : {}),
+    })
+    waiter.usage.set(turnId, { total, samples })
+  }
+
+  private settleStream(outcome: CodexTurnOutcome, selection: Readonly<ModelSelection>): void {
+    const stream = this.stream
+    if (stream === undefined) return
+    const { lastTurn: turn, activeStep: step } = this
+    const block = { type: 'text' as const, text: this.activeTurnText }
+    if (block.text !== '') this.pushStream({ type: 'block-end', index: 0, block })
+    const reason = outcome.kind === 'text' ? { kind: 'stop' as const }
+      : outcome.kind === 'aborted' ? { kind: 'aborted' as const, failure: { code: 'ABORTED', message: outcome.reason.kind } }
+        : { kind: 'error' as const, failure: outcome.failure ?? { code: 'UNKNOWN', message: failureMessage(outcome.error) } }
+    const samples = this.activeTurnId === undefined
+      ? [] : this.completionWaiter?.usage.get(this.activeTurnId)?.samples ?? []
+    const usage = samples.at(-1)
+    if (usage !== undefined) this.pushStream({ type: 'usage', usage })
+    this.pushStream({ type: 'finish', reason })
+    this.stream = undefined
+    try {
+      for (const priorUsage of samples.slice(0, -1)) {
+        const accumulator = new AssistantStreamAccumulator()
+        accumulator.push({ time: Date.now(), chunk: { type: 'usage', usage: priorUsage } })
+        this.session.append('assistant/attempt', { turn, step, stream: [...accumulator.snapshot()] })
+      }
+      const records = [...stream.accumulator.snapshot()]
+      const event = outcome.kind !== 'error' && block.text !== ''
+        ? this.session.append('assistant/message', {
+          turn, step, stream: records, ...(usage === undefined ? {} : { usage }),
+          message: createAssistantMessage({
+            content: [block], source: { provider: selection.provider, model: selection.model },
+          }),
+        }, { surfaceOp: 'append' })
+        : this.session.append('assistant/attempt', { turn, step, stream: records })
+      this.dispatch.emit('agent/assistant-stream', {
+        frame: { type: 'end', attemptId: stream.id, revision: ++this.streamRevision, index: stream.index,
+          outcome: { kind: 'committed', eventType: event.type, seq: event.seq } },
+      })
+    } catch (error: unknown) {
+      this.dispatch.emit('agent/assistant-stream', {
+        frame: { type: 'end', attemptId: stream.id, revision: ++this.streamRevision, index: stream.index,
+          outcome: { kind: 'abandoned' } },
+      })
+      throw error
+    }
   }
 
   private registerNotifications(): void {
@@ -910,9 +1233,12 @@ export class CodexAgent implements Agent {
     // Accumulate assistant text deltas while a turn is pending. Deltas can
     // arrive before the turn/start response sets the turn id.
     this.harness.client.onNotification('item/agentMessage/delta', (params: unknown) => {
-      if (!this.turnPending) return
+      if (!this.turnPending || !this.matchesAttempt(params)) return
       const delta = readDelta(params)
-      if (delta !== undefined) this.activeTurnText += delta
+      if (delta === undefined || delta === '' || this.stream === undefined) return
+      if (this.activeTurnText === '') this.pushStream({ type: 'block-start', index: 0, blockType: 'text' })
+      this.activeTurnText += delta
+      this.pushStream({ type: 'text-delta', index: 0, text: delta })
     })
     // Settle the active turn with the server-reported final status. The
     // params accept either { threadId, turn } or a bare Turn record.
@@ -924,6 +1250,7 @@ export class CodexAgent implements Agent {
       if (waiter.turnId === undefined) waiter.early.set(turn.id, turn)
       else if (waiter.turnId === turn.id) waiter.resolve(turn)
     })
+    this.harness.client.onNotification('thread/tokenUsage/updated', params => { this.recordTokenUsage(params) })
     this.harness.client.onNotification('item/started', (params) => { this.recordToolItem(params, false) })
     this.harness.client.onNotification('item/completed', (params) => { this.recordToolItem(params, true) })
     // A server-reported error fails the active turn.
@@ -932,20 +1259,24 @@ export class CodexAgent implements Agent {
       if ('threadId' in params && params.threadId !== this.thread?.id) return
       if ('turnId' in params && this.activeTurnId !== undefined && params.turnId !== this.activeTurnId) return
       const error = 'error' in params ? params.error : undefined
-      const message = typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
-        ? error.message : 'Codex App-Server reported a turn error.'
-      this.failActiveTurn(message)
+      if (this.completionWaiter !== undefined) this.completionWaiter.failure = codexFailure(error)
     })
     this.harness.client.on('disconnect', (error: Error) => {
-      this.failActiveTurn(error.message)
+      this.failActiveTurn({ message: error.message, code: 'UNKNOWN' })
     })
   }
 
-  private failActiveTurn(message: string): void {
+  private matchesAttempt(params: unknown): boolean {
+    if (typeof params !== 'object' || params === null) return false
+    if ('threadId' in params && params.threadId !== this.thread?.id) return false
+    return !('turnId' in params) || this.activeTurnId === undefined || params.turnId === this.activeTurnId
+  }
+
+  private failActiveTurn(failure: LlmFailure): void {
     const waiter = this.completionWaiter
     if (waiter === undefined) return
-    if (waiter.turnId === undefined) waiter.failure = message
-    else waiter.resolve({ id: waiter.turnId, items: [], status: 'failed', error: { message } })
+    if (waiter.turnId === undefined) waiter.disconnected = failure
+    else waiter.resolve({ id: waiter.turnId, items: [], status: 'failed', error: { message: failure.message } })
   }
 }
 
@@ -974,145 +1305,6 @@ export class CodexModel implements Model {
     if (selection.provider !== 'codex') throw new LlmError('Choose a Codex model for the Codex app-server Agent loop', 'MODEL_UNAVAILABLE')
     this.persist?.(selection)
     this.override = { ...selection }
-  }
-}
-
-type InboxState = Record<InboxTarget, UserMessage[]>
-
-/**
- * In-memory inbox mirroring the agent-loop inbox: two target lists, durable
- * 'agent/inbox/spliced' log events, and a claim primitive that drains
- * next-step input plus one next-turn message.
- */
-export class CodexInbox implements Inbox {
-  private readonly state: InboxState = { 'next-turn': [], 'next-step': [] }
-
-  constructor(private readonly session: Session) {}
-
-  /** Messages queued as new turns. */
-  get nextTurn(): readonly UserMessage[] {
-    return this.state['next-turn']
-  }
-
-  /** Messages queued into the active turn. */
-  get nextStep(): readonly UserMessage[] {
-    return this.state['next-step']
-  }
-
-  /** Whether any message is queued. */
-  get hasPending(): boolean {
-    return this.nextTurn.length > 0 || this.nextStep.length > 0
-  }
-
-  /** Drop every queued message. */
-  clear(): void {
-    this.splice('next-step', 0, this.nextStep.length, [])
-    this.splice('next-turn', 0, this.nextTurn.length, [])
-  }
-
-  /**
-   * Drain the inbox for one turn: every next-step message plus, for a
-   * next-turn claim, the first next-turn message.
-   * @param target The claim target.
-   * @param turn Unused; kept for symmetry with the agent-loop claim.
-   * @returns The claimed messages in queue order.
-   */
-  claim(target: InboxTarget, turn: number): UserMessage[] {
-    void turn
-    const claimed = this.mutate('next-step', 0, this.nextStep.length, [], false)
-    if (target === 'next-turn') {
-      claimed.push(...this.mutate('next-turn', 0, 1, [], false))
-    }
-    return claimed
-  }
-
-  /**
-   * Append one message to a target list.
-   * @param target The list to append to.
-   * @param message The message.
-   */
-  append(target: InboxTarget, message: UserMessage): void {
-    this.splice(target, Infinity, 0, [message])
-  }
-
-  /**
-   * Prepend one message to a target list.
-   * @param target The list to prepend to.
-   * @param message The message.
-   */
-  prepend(target: InboxTarget, message: UserMessage): void {
-    this.splice(target, 0, 0, [message])
-  }
-
-  /**
-   * Replace the queued message with the given id, if present.
-   * @param messageId The id to find.
-   * @param replacement The replacement message.
-   * @returns Whether a message was replaced.
-   */
-  replace(messageId: UserMessage['id'], replacement: UserMessage): boolean {
-    const target = this.targetOf(messageId)
-    if (target === undefined) return false
-    const index = this.state[target].findIndex(message => message.id === messageId)
-    this.splice(target, index, 1, [replacement])
-    return true
-  }
-
-  /**
-   * Remove the queued message with the given id, if present.
-   * @param messageId The id to find.
-   * @returns Whether a message was removed.
-   */
-  remove(messageId: UserMessage['id']): boolean {
-    const target = this.targetOf(messageId)
-    if (target === undefined) return false
-    const index = this.state[target].findIndex(message => message.id === messageId)
-    this.splice(target, index, 1, [])
-    return true
-  }
-
-  /**
-   * Splice one target list, logging the durable 'agent/inbox/spliced' event.
-   * @param target The list to edit.
-   * @param start Start index; Infinity appends.
-   * @param deleteCount Number of messages to remove.
-   * @param inserted Replacement messages.
-   * @returns The removed messages.
-   */
-  splice(target: InboxTarget, start: number, deleteCount: number, inserted: UserMessage[]): UserMessage[] {
-    return this.mutate(target, start, deleteCount, inserted, true)
-  }
-
-  private mutate(
-    target: InboxTarget,
-    start: number,
-    deleteCount: number,
-    inserted: UserMessage[],
-    discardRemoved: boolean,
-  ): UserMessage[] {
-    const list = this.state[target]
-    const index = start === Infinity ? list.length : Math.min(start, list.length)
-    const count = Math.max(0, Math.min(deleteCount, list.length - index))
-    for (const message of inserted) {
-      if (this.targetOf(message.id) !== undefined) {
-        throw new Error(`message "${String(message.id)}" is already pending`)
-      }
-    }
-    const removed = list.splice(index, count, ...inserted)
-    this.session.append('agent/inbox/spliced', {
-      target,
-      start: index,
-      ...(removed.length > 0 ? { removedCount: removed.length } : {}),
-      inserted,
-      ...(discardRemoved && removed.length > 0 ? { outcome: 'canceled' } : {}),
-    })
-    return removed
-  }
-
-  private targetOf(messageId: UserMessage['id']): InboxTarget | undefined {
-    if (this.state['next-turn'].some(message => message.id === messageId)) return 'next-turn'
-    if (this.state['next-step'].some(message => message.id === messageId)) return 'next-step'
-    return undefined
   }
 }
 
@@ -1156,4 +1348,28 @@ function readTurn(params: unknown): Turn | undefined {
   }
   if ('id' in params && 'items' in params && 'status' in params) return params as Turn
   return undefined
+}
+
+/** Normalize structured App Server request failures for DSH recovery listeners. */
+function codexFailure(value: unknown): LlmFailure {
+  const message = typeof value === 'object' && value !== null && 'message' in value && typeof value.message === 'string'
+    ? value.message : 'Codex App Server reported a turn error.'
+  const code = typeof value === 'object' && value !== null && 'codexErrorInfo' in value
+    && value.codexErrorInfo === 'contextWindowExceeded' ? CONTEXT_WINDOW_EXCEEDED_CODE : 'UNKNOWN'
+  return { message, code }
+}
+
+/** Unknown Codex items may perform effects outside the hosted tool registry. */
+function mayHaveEffects(item: unknown): boolean {
+  if (typeof item !== 'object' || item === null || !('type' in item)) return true
+  switch (item.type) {
+    case 'agentMessage':
+    case 'userMessage':
+    case 'reasoning':
+    case 'plan':
+    case 'contextCompaction':
+      return false
+    default:
+      return true
+  }
 }

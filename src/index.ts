@@ -7,13 +7,16 @@
 
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CodexFactory } from './agent.ts'
+import { CodexAgent, CodexFactory } from './agent.ts'
+import { codexThreadProjection } from './thread-status.ts'
 import { CodexCatalogAdapter } from './catalog.ts'
 import { inflateBundledBinary, inflateBundledCodeModeHost, resolveCodexAppServerPath } from './harness.ts'
 
@@ -23,7 +26,8 @@ export { CodexHarnessClosedError, CodexHarnessRuntime, CodexHarnessStartError } 
 export type { CodexHarnessRuntimeConfig, StartThreadOptions } from './harness.ts'
 
 export const name = 'codex-harness'
-export const inject = ['agents', 'sessionProjections', 'sessions', 'llm']
+// Agent-scoped prompt contributions also access the tools service through agent.ctx.
+export const inject = ['agents', 'sessionProjections', 'sessions', 'llm', 'systemPrompt', 'tools']
 
 /** Plugin configuration: the app-server binary to drive and its approval behavior. */
 export interface Config {
@@ -96,6 +100,23 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     return
   }
   const selections = await ctx.sessionProjections.register(modelSelectionProjectionDefinition)
+  const threads = await ctx.sessionProjections.register(codexThreadProjection)
+  ctx.inject(['connection'], (scope) => {
+    scope.effect(() => scope.connection.fetch.register({
+      path: '/api/codex-harness.thread-status',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      async fetch(request) {
+        const id = new URL(request.url).searchParams.get('sessionId')
+        const agent = id === null ? undefined : ctx.agents.get(SessionId(id))
+        if (!(agent instanceof CodexAgent)) return Response.json({ codex: false })
+        const binding = threads.stateOf(agent.session)
+        const threadId = binding?.sessionId === id ? binding.threadId : null
+        return Response.json({ codex: true, threadId }, { headers: { 'cache-control': 'no-store' } })
+      },
+    }), 'codexHarness.threadStatus()')
+  })
+
   // new URL('../') keeps the trailing slash, so join() lands at <package>/bin;
   // wrapping in dirname() would strip it and climb one directory too far.
   const packageRoot = fileURLToPath(new URL('../', import.meta.url))
@@ -132,11 +153,14 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       return info.inputModalities?.includes('image') === true
     },
   })
+  await factory.initializeInbox()
   ctx.effect(() => () => factory.closeCatalogProbe(), 'codexHarness.closeCatalogProbe()')
   if (config.startOnBoot) {
     ctx.effect(() => () => factory.closeStandby(), 'codexHarness.closeStandby()')
     await factory.startStandby()
   }
+  ctx.systemPrompt.variable('provider', context => context.modelSelection?.provider ?? context.agent?.options.provider)
+  ctx.systemPrompt.variable('model', context => context.modelSelection?.model ?? context.agent?.options.model)
   ctx.effect(() => ctx.agents.setFactory(factory), 'codexHarness.setFactory()')
   ctx.effect(() => ctx.llm.registerAdapter(['codex'], catalog), 'codexHarness.registerCatalog()')
 }

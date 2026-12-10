@@ -39,3 +39,22 @@ export const harnessToolRequest = z.object({
   threadId: z.string(), turnId: z.string(), callId: z.string(), namespace: z.literal('harness'),
   tool: z.string(), arguments: z.unknown().optional(),
 })
+
+const tokenCount = z.number().int().nonnegative()
+
+/** Per-response and cumulative counters emitted by the App Server. */
+export const tokenUsageNotification = z.object({
+  threadId: z.string(),
+  turnId: z.string(),
+  tokenUsage: z.object({
+    total: z.object({ totalTokens: tokenCount }),
+    last: z.object({
+      inputTokens: tokenCount,
+      cachedInputTokens: tokenCount,
+      cacheWriteInputTokens: tokenCount.optional(),
+      outputTokens: tokenCount,
+      reasoningOutputTokens: tokenCount,
+      totalTokens: tokenCount,
+    }),
+  }),
+})

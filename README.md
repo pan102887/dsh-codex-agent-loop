@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Use the Codex agent loop in Harness Desktop with session resume, tool results and supported attachments. Codex assembles prompts and manages context. Harness displays tool activity, handles supported approvals and executes explicitly exposed Harness tools.
+Use the Codex agent loop in Harness Desktop with session resume, tool results and supported attachments. Harness assembles its instructions and runtime context from active plugins. Codex runs the model and its internal tool loop. Harness displays tool activity, handles supported approvals and executes explicitly exposed Harness tools.
 
 ## Table of Contents
 
@@ -40,7 +40,7 @@ The package ships `bin/codex-app-server-<platform>-<arch>.gz` and `bin/codex-cod
 
 ### Mounting in cordis.yml
 
-Add these entries to the profile's `cordis.patch.yml` to give this plugin ownership of the Agent loop:
+Mount the DSH system prompt and tools services in the profile. Then add these entries to the profile's `cordis.patch.yml` to give this plugin ownership of the Agent loop:
 
 ```yaml
 - id: agent-loop
@@ -56,6 +56,10 @@ Add these entries to the profile's `cordis.patch.yml` to give this plugin owners
 In Desktop, open **Agent loop** in the left sidebar, choose **Official DSH agent loop** or **Codex app-server**, and save. Quit and reopen Desktop to apply the choice. Keep a native model in `agent-default-model` and set the preferred Codex model under this plugin's `model` field. When the official loop opens a session whose previous Codex model has no registered provider, it selects the native default.
 
 In Codex mode, the model picker lists the signed-in app-server's public models and supported reasoning efforts under **Codex app-server**. The selected model and effort apply to the next turn and survive session recovery.
+
+Billion Context can route the App Server through its own Codex launcher. Set `codexAppServer` to the installed `bili` executable and add `[codex, app-server, --listen, "stdio://"]` to `args`. The DSH-native Billion Context hook applies to model requests made by DSH Host. Each fresh Codex thread has its own proxy identity, so DSH still restores context from its Session log.
+
+The Billion Context 0.1.219 conversation tab can use this plugin’s session-to-thread lookup. Apply the [client patch](patches/billion-context@0.1.219.patch) to that version’s installed package root with `patch -p1`, then restart Desktop. The Codex tab resolves the exact thread and waits for its first proxied request. Reapply a compatible patch after replacing the Billion Context installation.
 
 ### Config
 
@@ -92,6 +96,7 @@ The plugin starts one App-Server per Agent and exchanges JSON-RPC over stdio. Ea
 | [`src/agent.ts`](src/agent.ts) | `CodexFactory` and `CodexAgent`: per-agent child spawn, followups, and teardown. |
 | [`src/harness.ts`](src/harness.ts) | `CodexHarnessRuntime`: JSON-RPC thread start/resume, turns, delta streaming, and bundled-binary resolution. |
 | [`src/codec.ts`](src/codec.ts) | Newline-delimited JSON-RPC framing for the stdio link. |
+| [`src/inbox.ts`](src/inbox.ts) | DSH inbox projection and queue lifecycle events. |
 | [`src/projection.ts`](src/projection.ts) | Projection from the current Session conversation to Responses history items. |
 
 </details>
@@ -115,11 +120,11 @@ The plugin starts one App-Server per Agent and exchanges JSON-RPC over stdio. Ea
 
 #### What the model sees
 
-Before each request the bridge projects `session.deriveMessages()` into Codex history, including logged instructions, dialogue, supported attachments and paired tool calls and results. It submits new input once and writes the outcome to the same Session log.
+The DSH prompt assembly and `agent/pre-step` hooks run before each DSH step. Live steering also passes through `agent/pre-step` before reaching Codex. The bridge records the admitted instructions, runtime context and input in the Session and projects them into a fresh Codex thread with retained dialogue, supported attachments and paired tool calls. When resuming a legacy transcript with dialogue and no system head, the bridge records the prompt as a developer message. A stop-hook steer starts another DSH step in the same turn.
 
 #### Token effect
 
-The App-Server meters the projected history and new turn. Every turn sends the current history again.
+Every turn sends the current history again. The bridge records reported App Server usage per response and uses the final response to anchor DSH’s context estimate.
 
 #### KV Cache effect
 
@@ -129,10 +134,11 @@ Independent. Cross-turn Codex thread state is discarded. Upstream prompt caching
 
 <a id="known-limitations-and-deferred-work"></a>
 
-- **Tool routing** — expose Harness tools explicitly with `harnessTools`. New Codex threads receive the configured schemas, and invocations use the Harness executor and its guards. The bridge returns text results and records Codex command, file-change and MCP items.
+- **Tool routing** — use `harnessTools` to allow DSH capabilities. In Standard mode Codex can call those tools directly. In PTC mode Codex calls DSH’s `run_code`, whose SDK and dispatch use the same allowlist. Tools activated during execution enter the next DSH step in the same turn. DSH tool hooks run for bridged calls. Codex command, file-change and MCP items are recorded in the Session.
 - **Approval scope** — `on-request` and `untrusted` route command and file-change requests through Harness approval. `never` declines received requests. Sandbox permission increases and network approval requests are declined.
 - **Bundled binaries cover one platform** — only `darwin-arm64` ships bundled; other platforms must build or install `codex-app-server` and `codex-code-mode-host` from codex-rs and point `codexAppServer` at the server.
 - **Experimental status** — the package is an evaluated capability without a product-support commitment; its protocol and events may change.
+- **Request hooks** — DSH request and request-error listeners run at the App Server boundary. A confirmed context overflow can retry once after a listener rewrites the Session history, provided the attempt has not made a tool call or accepted steering. App Server owns its internal model requests and does not expose the DSH sampling controls or `llm/stream` middleware.
 - **Context ownership** — Codex assembles its execution prompt and may compact within a turn. Subsequent turns use the logged Harness history. Server-private reasoning state and background thread activity are scoped to the temporary turn.
 
 ### Dev Note

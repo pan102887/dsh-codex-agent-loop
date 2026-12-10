@@ -167,7 +167,7 @@ export interface Turn {
   /** The turn's lifecycle status. */
   status: TurnStatus
   /** Turn failure detail when \`status\` is \`failed\`, null otherwise. */
-  error?: { message: string } | null
+  error?: { message: string; codexErrorInfo?: unknown } | null
   /** Unix seconds at turn start, or null when unknown. */
   startedAt?: number | null
   /** Unix seconds at turn completion, or null when unfinished. */
@@ -201,5 +201,7 @@ declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     /** The Codex thread this session reopens on resume. */
     'plugin:codex-harness/thread/started': { threadId: string; resumable?: true; turnId?: string }
+    /** Temporary Codex thread that most recently served this DSH session. */
+    'plugin:codex-harness/thread/observed': { sessionId: string; threadId: string }
   }
 }

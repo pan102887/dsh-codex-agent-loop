@@ -9,8 +9,8 @@
   en: ae623e5f049afecf
   zh: 378f705519b88f12
 /deepseek-ai-dsh-codex-harness/summary:
-  en: e8ca69bf762d6568
-  zh: 416cf931d0cd4f0f
+  en: 427d18aef56782b9
+  zh: b3ae0748bcc2b69e
 /deepseek-ai-dsh-codex-harness/table-of-contents:
   en: b563e4ec4727d0de
   zh: 44ebe7ceeda3dff6
@@ -27,8 +27,8 @@
   en: 0b2037d6ddd6020b
   zh: b19f1b10202f39aa
 /deepseek-ai-dsh-codex-harness/use-this-package/mounting-in-cordis-yml:
-  en: e3474ad6b6784f8c
-  zh: a13a4c1084ca8818
+  en: cfbf7ef303d0aae2
+  zh: e3673a38b9ca633b
 /deepseek-ai-dsh-codex-harness/use-this-package/config:
   en: 2d611b3db71a23e2
   zh: 181560d538c39a48
@@ -36,8 +36,8 @@
   en: 2848dbda2bc6c591
   zh: b7cc7501e7985546
 /deepseek-ai-dsh-codex-harness/understand-the-implementation/source-map:
-  en: 859e6357288c3e15
-  zh: bb8e98c2532afaee
+  en: bdcce84ccfb0a9b0
+  zh: 9c7fd5b2d91db3b6
 /deepseek-ai-dsh-codex-harness/further-exploration:
   en: 7c21b53e9b4f7ba9
   zh: 3147cabe607f9537
@@ -48,17 +48,17 @@
   en: f1f74ad14b09bf52
   zh: 67899fecb5c5098a
 /deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/what-the-model-sees:
-  en: a506f4db86773e80
-  zh: b703f41e58a69b08
+  en: 554a3e2208d9aa37
+  zh: 060a5a26b5a0f7d3
 /deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/token-effect:
-  en: 000c9cb6cd54d5bd
-  zh: a44489d0232da03d
+  en: c073705c69e4d76a
+  zh: f1233c8470074bfd
 /deepseek-ai-dsh-codex-harness/model-experience/session-events-for-the-app-server-exchange/kv-cache-effect:
   en: 3017b3bd10482eab
   zh: 40f8b505eaacab26
 /deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work:
-  en: a65af96c1ff99a7f
-  zh: d4b602fbe18a57d9
+  en: b18134a2458e7d00
+  zh: 8d50fa94f1596696
 /deepseek-ai-dsh-codex-harness/known-limitations-and-deferred-work/dev-note:
   en: da835f56a6801076
   zh: b290f2c14756c31e
